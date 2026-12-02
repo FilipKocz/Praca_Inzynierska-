@@ -52,7 +52,7 @@ add_executable(viewer
     main.cpp
     MainWindow.h MainWindow.cpp
     PointCloudView.h PointCloudView.cpp
-    Discretizer.h Discretizer.cpp
+    Discretizer.h Discretizer.cpp CylinderShape.h
     ShapeDialog.h ShapeDialog.cpp
     MeshIO.h MeshIO.cpp
     PointExport.h PointExport.cpp

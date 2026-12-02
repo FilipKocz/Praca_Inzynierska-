@@ -44,7 +44,57 @@ DensityFunction makeDensity(const DensitySpec& spec) {
     };
 }
 
+bool supportsZone(ShapeKind kind) { return kind != ShapeKind::Mesh; }
+
+namespace {
+
+// t = 0 w środku bryły, t = 1 na powierzchni, t > 1 na zewnątrz.
+double zoneT(const ShapeSpec& s, double x, double y, double z) {
+    const double d[3] = {x - s.cx, y - s.cy, z - s.cz};
+    switch (s.kind) {
+        case ShapeKind::Ball:
+            return std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / s.r;
+        case ShapeKind::Box:
+            return std::max({std::abs(d[0]), std::abs(d[1]), std::abs(d[2])}) / s.r;
+        case ShapeKind::Cylinder: {
+            const double u = d[(s.axis + 1) % 3], v = d[(s.axis + 2) % 3];
+            return std::max(std::sqrt(u * u + v * v) / s.r, std::abs(d[s.axis]) / (0.5 * s.height));
+        }
+        case ShapeKind::Mesh:
+            break;
+    }
+    return 2.0;
+}
+
+}  // namespace
+
+DensityFunction makeDensity(const DensitySpec& spec, const std::vector<ShapeSpec>& shapes) {
+    const DensityFunction base = makeDensity(spec);
+    std::vector<ShapeSpec> zones;
+    for (const ShapeSpec& s : shapes)
+        if (!s.subtract && supportsZone(s.kind) && s.zone.mode != ZoneMode::None) zones.push_back(s);
+    if (zones.empty()) return base;
+
+    return [base, zones](double x, double y, double z, double s) {
+        // Gdy bryły z własnym h nachodzą na siebie, wygrywa gęstsza (mniejsze h).
+        double h = 0.0;
+        for (const ShapeSpec& zs : zones) {
+            const double t = zoneT(zs, x, y, z);
+            if (t > 1.0) continue;
+            const ZoneDensity& zd = zs.zone;
+            const double hz = zd.mode == ZoneMode::Constant
+                                  ? zd.hCenter
+                                  : zd.hCenter + t * (zd.hSurface - zd.hCenter);
+            h = h > 0.0 ? std::min(h, hz) : hz;
+        }
+        return h > 0.0 ? h : base(x, y, z, s);
+    };
+}
+
 double estimatePointCount(const std::vector<ShapeSpec>& shapes, const DensitySpec& density) {
+    for (const ShapeSpec& s : shapes)
+        if (s.zone.mode != ZoneMode::None) return 0.0;   // sprawdza dopiero Discretizer
+
     double volume = 0.0, area = 0.0;
     for (const ShapeSpec& s : shapes) {
         if (s.subtract) continue;
@@ -56,6 +106,10 @@ double estimatePointCount(const std::vector<ShapeSpec>& shapes, const DensitySpe
             case ShapeKind::Box:
                 volume += 8.0 * std::pow(s.r, 3);
                 area += 24.0 * s.r * s.r;
+                break;
+            case ShapeKind::Cylinder:
+                volume += M_PI * s.r * s.r * s.height;
+                area += 2.0 * M_PI * s.r * (s.r + s.height);
                 break;
             case ShapeKind::Mesh: {
                 const double v = s.meshVolume * std::pow(s.r, 3);

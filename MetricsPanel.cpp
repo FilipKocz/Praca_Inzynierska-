@@ -17,6 +17,7 @@ public:
     }
 
     void setEmptyText(const QString& t) { emptyText_ = t; update(); }
+    void setCountLabel(const QString& t) { countLabel_ = t; }
 
     void setData(const std::vector<double>& values, int bins, double mean) {
         counts_.assign(bins, 0);
@@ -84,9 +85,9 @@ protected:
                                  0, int(counts_.size()) - 1);
         const double w = (hi_ - lo_) / counts_.size();
         QToolTip::showText(e->globalPosition().toPoint(),
-                           QString("odległość: %1 – %2\nsąsiadów: %3")
+                           QString("odległość: %1 – %2\n%3: %4")
                                .arg(lo_ + b * w, 0, 'g', 4).arg(lo_ + (b + 1) * w, 0, 'g', 4)
-                               .arg(counts_[b]),
+                               .arg(countLabel_).arg(counts_[b]),
                            this);
     }
 
@@ -94,6 +95,7 @@ private:
     std::vector<int> counts_;
     double lo_ = 0, hi_ = 0, mean_ = 0;
     QString emptyText_;
+    QString countLabel_ = "sąsiadów";
 };
 
 namespace {
@@ -115,10 +117,9 @@ Stats computeStats(const std::vector<double>& v) {
 }
 
 QString statsText(const Stats& st) {
-    return QString("min: %1   max: %2\nśrednia: %3   odch. std.: %4\nmin / max: %5")
+    return QString("min: %1   max: %2\nśrednia: %3   odch. std.: %4")
         .arg(st.min, 0, 'g', 5).arg(st.max, 0, 'g', 5)
-        .arg(st.mean, 0, 'g', 5).arg(st.stdev, 0, 'g', 5)
-        .arg(st.max > 0 ? st.min / st.max : 0.0, 0, 'f', 3);
+        .arg(st.mean, 0, 'g', 5).arg(st.stdev, 0, 'g', 5);
 }
 
 }  // namespace
@@ -140,6 +141,11 @@ MetricsPanel::MetricsPanel(QWidget* parent) : QWidget(parent) {
     globalStats_ = new QLabel;
     globalStats_->setWordWrap(true);
     globalStats_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    ratio_ = new QLabel;
+    ratio_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    globalHistogram_ = new Histogram;
+    globalHistogram_->setEmptyText("Brak punktów.");
+    globalHistogram_->setCountLabel("punktów");
 
     auto* layout = new QVBoxLayout(this);
     layout->addWidget(title_);
@@ -149,8 +155,10 @@ MetricsPanel::MetricsPanel(QWidget* parent) : QWidget(parent) {
     form->addRow("Liczba przedziałów", bins_);
     layout->addLayout(form);
     layout->addWidget(hoverInfo_);
+    layout->addWidget(ratio_);
     layout->addSpacing(8);
-    layout->addWidget(new QLabel("<b>Cała dyskretyzacja: d_min</b>"));
+    layout->addWidget(new QLabel("<b>Cała dyskretyzacja: rozkład d_min</b>"));
+    layout->addWidget(globalHistogram_, 1);
     layout->addWidget(globalStats_);
 
     connect(bins_, &QSpinBox::valueChanged, this, &MetricsPanel::refresh);
@@ -166,6 +174,7 @@ void MetricsPanel::setCloud(const PointCloud& pc) {
     hoveredIndex_ = -1;
     hoverInfo_->clear();
 
+    globalDists_ = pc.nnDist;
     const Stats st = computeStats(pc.nnDist);
     globalStats_->setText(pc.nnDist.empty()
                               ? "Brak punktów."
@@ -182,13 +191,19 @@ void MetricsPanel::setNeighbors(int index, const QVector<double>& distances, con
 }
 
 void MetricsPanel::refresh() {
+    globalHistogram_->setData(globalDists_, bins_->value(), computeStats(globalDists_).mean);
     if (neighborDists_.empty()) {
         title_->setText("<b>Odległości do sąsiadów</b>");
         histogram_->setData({}, bins_->value(), 0.0);
+        ratio_->setText("<b>d_min / d_max:</b> –");
         return;
     }
     const Stats st = computeStats(neighborDists_);
     title_->setText(QString("<b>Odległości do %1 sąsiadów punktu #%2</b>")
                         .arg(neighborDists_.size()).arg(hoveredIndex_));
     histogram_->setData(neighborDists_, bins_->value(), st.mean);
+    // Najbliższy / najdalszy z podświetlonych sąsiadów.
+    ratio_->setText(QString("<b>d_min / d_max = %1 / %2 = %3</b>")
+                        .arg(st.min, 0, 'g', 4).arg(st.max, 0, 'g', 4)
+                        .arg(st.max > 0 ? st.min / st.max : 0.0, 0, 'f', 3));
 }

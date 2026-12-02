@@ -13,14 +13,28 @@ struct PointCloud {
     int size() const { return static_cast<int>(type.size()); }
 };
 
-enum class ShapeKind { Box, Ball, Mesh };
+enum class ShapeKind { Box, Ball, Mesh, Cylinder };
+
+// Własne h wewnątrz bryły (kula, sześcian, walec). Poza bryłami działa DensitySpec.
+//   Linear: h = hCenter w środku, liniowo do hSurface na powierzchni.
+enum class ZoneMode { None, Constant, Linear };
+
+struct ZoneDensity {
+    ZoneMode mode = ZoneMode::None;
+    double hCenter = 0.02;
+    double hSurface = 0.05;
+};
 
 // Sześcian: r = połowa krawędzi. Siatka: (cx, cy, cz) = przesunięcie, r = skala.
+// Walec: r = promień, height = wysokość, axis = oś walca (0 = x, 1 = y, 2 = z).
 struct ShapeSpec {
     ShapeKind kind = ShapeKind::Ball;
     bool subtract = false;
     double cx = 0.0, cy = 0.0, cz = 0.0;
     double r = 0.5;
+    double height = 1.0;   // tylko walec
+    int axis = 2;          // tylko walec
+    ZoneDensity zone;
     std::string file;
     double meshVolume = 0.0;   // w skali 1
 };

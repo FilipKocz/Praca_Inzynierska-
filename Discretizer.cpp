@@ -11,6 +11,7 @@
 #include <medusa/bits/domains/GeneralFill.hpp>
 #include <medusa/bits/spatial_search/KDTree.hpp>
 
+#include "CylinderShape.h"
 #include "Density.h"
 #include "MeshIO.h"
 
@@ -34,6 +35,8 @@ std::unique_ptr<DomainShape<Vec3d>> makeShape(const ShapeSpec& s) {
     }
     case ShapeKind::Ball:
         return std::make_unique<BallShape<Vec3d>>(c, s.r);
+    case ShapeKind::Cylinder:
+        return std::make_unique<dv::CylinderShape>(c, s.r, s.height, s.axis);
     case ShapeKind::Mesh: {
         // Plik czyta CGAL (Medusa sama czyta tylko OFF i binarny STL).
         Mesh mesh;
@@ -114,7 +117,7 @@ PointCloud discretize(const std::vector<ShapeSpec>& shapes, const DensitySpec& d
     }
     if (!domain) return {};
 
-    const DensityFunction h = makeDensity(density);
+    const DensityFunction h = makeDensity(density, shapes);
 
     // Na brzegu s = 0.
     DomainDiscretization<Vec3d> d = domain->discretizeBoundaryWithDensity(

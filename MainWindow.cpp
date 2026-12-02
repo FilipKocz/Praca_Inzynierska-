@@ -36,8 +36,19 @@ QString shapeName(const std::vector<ShapeSpec>& shapes, size_t index) {
     int number = 0;
     for (size_t i = 0; i <= index; ++i)
         if (shapes[i].kind == kind) ++number;
-    const char* base = kind == ShapeKind::Ball ? "Kula" : kind == ShapeKind::Box ? "Sześcian" : "Siatka";
+    const char* base = kind == ShapeKind::Ball ? "Kula"
+                     : kind == ShapeKind::Box ? "Sześcian"
+                     : kind == ShapeKind::Cylinder ? "Walec" : "Siatka";
     return QString("%1 %2").arg(base).arg(number);
+}
+
+QString zoneText(const ZoneDensity& z) {
+    switch (z.mode) {
+        case ZoneMode::Constant: return QString("   h=%1").arg(z.hCenter);
+        case ZoneMode::Linear:   return QString("   h: %1→%2").arg(z.hCenter).arg(z.hSurface);
+        case ZoneMode::None:     break;
+    }
+    return {};
 }
 
 QString describe(const std::vector<ShapeSpec>& shapes, size_t index) {
@@ -49,14 +60,19 @@ QString describe(const std::vector<ShapeSpec>& shapes, size_t index) {
             .arg(shapeName(shapes, index), QFileInfo(QString::fromStdString(s.file)).fileName(),
                  center)
             .arg(s.r);
+    if (s.kind == ShapeKind::Cylinder)
+        return op + QString("%1   S=%2   r=%3   L=%4   oś %5")
+            .arg(shapeName(shapes, index), center)
+            .arg(s.r).arg(s.height).arg(QChar("xyz"[s.axis])) + zoneText(s.zone);
     return op + QString("%1   S=%2   %3=%4")
         .arg(shapeName(shapes, index), center, s.kind == ShapeKind::Ball ? "r" : "a/2")
-        .arg(s.r);
+        .arg(s.r) + zoneText(s.zone);
 }
 
 // Bryła schowana w całości w innej nic nie zmienia - ostrzegamy o tym.
 bool isInside(const ShapeSpec& in, const ShapeSpec& out) {
     if (in.kind == ShapeKind::Mesh || out.kind == ShapeKind::Mesh) return false;
+    if (in.kind == ShapeKind::Cylinder || out.kind == ShapeKind::Cylinder) return false;
     const double eps = 1e-9;
     const double c[3] = {in.cx, in.cy, in.cz};
     const double o[3] = {out.cx, out.cy, out.cz};
@@ -90,6 +106,7 @@ QString containmentWarnings(const std::vector<ShapeSpec>& shapes) {
     for (size_t i = 0; i < shapes.size(); ++i)
         for (size_t j = 0; j < shapes.size(); ++j)
             if (i != j && !shapes[i].subtract && !shapes[j].subtract &&
+                shapes[i].zone.mode == ZoneMode::None &&
                 isInside(shapes[i], shapes[j]) &&
                 !(j > i && isInside(shapes[j], shapes[i]))) {   // identyczne bryły: zgłoś raz
                 lines << QString("Uwaga: %1 leży w całości wewnątrz: %2.")
@@ -114,9 +131,11 @@ MainWindow::MainWindow() {
 
     auto* addBallBtn = new QPushButton("Dodaj kulę...");
     auto* addBoxBtn = new QPushButton("Dodaj sześcian...");
+    auto* addCylinderBtn = new QPushButton("Dodaj walec...");
     auto* addRow = new QHBoxLayout;
     addRow->addWidget(addBallBtn);
     addRow->addWidget(addBoxBtn);
+    addRow->addWidget(addCylinderBtn);
     layout->addLayout(addRow);
     auto* addMeshBtn = new QPushButton("Wczytaj STL...");
     layout->addWidget(addMeshBtn);
@@ -175,10 +194,9 @@ MainWindow::MainWindow() {
                            .arg(pc.xyz[3*i+2], 0, 'g', 5);
         if (!pc.nnDist.empty()) text += QString("\nd_min = %1").arg(pc.nnDist[i], 0, 'g', 5);
         if (!dists.isEmpty())
-            text += QString("\n%1 sąsiadów: najbliższy %2, najdalszy %3\nmin / max = %4")
+            text += QString("\n%1 sąsiadów: najbliższy %2, najdalszy %3")
                         .arg(nbrs.size())
-                        .arg(dists.front(), 0, 'g', 5).arg(dists.back(), 0, 'g', 5)
-                        .arg(dists.front() / dists.back(), 0, 'f', 3);
+                        .arg(dists.front(), 0, 'g', 5).arg(dists.back(), 0, 'g', 5);
         metrics_->setNeighbors(i, dists, text);
     });
 
@@ -188,6 +206,7 @@ MainWindow::MainWindow() {
 
     connect(addBallBtn, &QPushButton::clicked, this, [this] { addShape(ShapeKind::Ball); });
     connect(addBoxBtn, &QPushButton::clicked, this, [this] { addShape(ShapeKind::Box); });
+    connect(addCylinderBtn, &QPushButton::clicked, this, [this] { addShape(ShapeKind::Cylinder); });
     connect(addMeshBtn, &QPushButton::clicked, this, [this] { addShape(ShapeKind::Mesh); });
     connect(editBtn, &QPushButton::clicked, this, &MainWindow::editShape);
     connect(removeBtn, &QPushButton::clicked, this, &MainWindow::removeShape);
@@ -209,7 +228,7 @@ MainWindow::MainWindow() {
     buildMenu();
     resize(1500, 850);
     updateTitle();
-    status_->setText("Brak brył. Dodaj kulę, sześcian albo wczytaj plik STL.");
+    status_->setText("Brak brył. Dodaj kulę, sześcian, walec albo wczytaj plik STL.");
 }
 
 void MainWindow::addShape(ShapeKind kind) {
@@ -226,6 +245,8 @@ void MainWindow::addShape(ShapeKind kind) {
             proposal.cy = it->cy;
             proposal.cz = it->cz;
             proposal.r = it->r;
+            proposal.height = it->kind == ShapeKind::Cylinder ? it->height : 2.0 * it->r;
+            proposal.axis = it->kind == ShapeKind::Cylinder ? it->axis : 2;
             break;
         }
     }
@@ -270,7 +291,8 @@ void MainWindow::shapesChanged() {
     double depth = 0.0;
     for (const ShapeSpec& s : shapes_) {
         if (s.subtract) continue;
-        const double r = s.kind == ShapeKind::Mesh ? 0.5 * std::cbrt(s.meshVolume) * s.r : s.r;
+        const double r = s.kind == ShapeKind::Mesh ? 0.5 * std::cbrt(s.meshVolume) * s.r
+                       : s.kind == ShapeKind::Cylinder ? std::min(s.r, 0.5 * s.height) : s.r;
         depth = std::max(depth, r);
     }
     density_->setPlotRange(depth);
@@ -294,7 +316,7 @@ void MainWindow::startJob() {
         cloudUpToDate_ = true;
         view_->setPointCloud(PointCloud{}, false);
         metrics_->setCloud(PointCloud{});
-        status_->setText("Brak brył. Dodaj kulę, sześcian albo wczytaj plik STL.");
+        status_->setText("Brak brył. Dodaj kulę, sześcian, walec albo wczytaj plik STL.");
         return;
     }
 
@@ -353,16 +375,17 @@ void MainWindow::onJobFinished() {
     int common = 0;
     for (int i = 0; i < pc.size(); ++i)
         if (pc.type[i] > 0 && !pc.overlap.empty() && pc.overlap[i] >= 2) ++common;
-    int balls = 0, boxes = 0, meshes = 0, cuts = 0;
+    int balls = 0, boxes = 0, cylinders = 0, meshes = 0, cuts = 0;
     for (const ShapeSpec& s : shapes_) {
         balls += (s.kind == ShapeKind::Ball);
         boxes += (s.kind == ShapeKind::Box);
+        cylinders += (s.kind == ShapeKind::Cylinder);
         meshes += (s.kind == ShapeKind::Mesh);
         cuts += s.subtract;
     }
-    QString text = QString("Kule: %1, sześciany: %2, siatki: %3 (w tym wycinanych: %4)\n"
-                           "Punkty: %5 (w części wspólnej: %6)\nCzas: %7 ms")
-                       .arg(balls).arg(boxes).arg(meshes).arg(cuts)
+    QString text = QString("Kule: %1, sześciany: %2, walce: %3, siatki: %4 (w tym wycinanych: %5)\n"
+                           "Punkty: %6 (w części wspólnej: %7)\nCzas: %8 ms")
+                       .arg(balls).arg(boxes).arg(cylinders).arg(meshes).arg(cuts)
                        .arg(pc.size()).arg(common).arg(clock_.elapsed());
     const QString warnings = containmentWarnings(shapes_);
     if (!warnings.isEmpty()) text += "\n\n" + warnings;

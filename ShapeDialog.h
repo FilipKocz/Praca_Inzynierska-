@@ -32,6 +32,17 @@ private:
     QDoubleSpinBox* r_ = nullptr;
     QLabel* centerLabel_ = nullptr;
     QLabel* sizeLabel_ = nullptr;
+    QDoubleSpinBox* height_ = nullptr;
+    QComboBox* axis_ = nullptr;
+    QLabel* heightLabel_ = nullptr;
+    QLabel* axisLabel_ = nullptr;
+
+    QComboBox* zoneMode_ = nullptr;
+    QDoubleSpinBox* hCenter_ = nullptr;
+    QDoubleSpinBox* hSurface_ = nullptr;
+    QLabel* zoneLabel_ = nullptr;
+    QLabel* hCenterLabel_ = nullptr;
+    QLabel* hSurfaceLabel_ = nullptr;
 
     QWidget* fileRow_ = nullptr;
     QLabel* fileLabel_ = nullptr;

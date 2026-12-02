@@ -1,4 +1,5 @@
 #include "ShapeDialog.h"
+#include "Density.h"
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QLabel>
@@ -31,6 +32,7 @@ ShapeDialog::ShapeDialog(QWidget* parent) : QDialog(parent) {
     kind_ = new QComboBox;
     kind_->addItem("Kula", int(ShapeKind::Ball));
     kind_->addItem("Sześcian", int(ShapeKind::Box));
+    kind_->addItem("Walec", int(ShapeKind::Cylinder));
     kind_->addItem("Siatka z pliku (STL)", int(ShapeKind::Mesh));
 
     op_ = new QComboBox;
@@ -68,6 +70,31 @@ ShapeDialog::ShapeDialog(QWidget* parent) : QDialog(parent) {
     r_->setDecimals(4);
     sizeLabel_ = new QLabel;
 
+    height_ = makeSpin(0.0001, 1e6, 1.0);
+    height_->setDecimals(4);
+    heightLabel_ = new QLabel("Wysokość");
+    axis_ = new QComboBox;
+    axis_->addItem("x", 0);
+    axis_->addItem("y", 1);
+    axis_->addItem("z", 2);
+    axisLabel_ = new QLabel("Oś walca");
+
+    zoneMode_ = new QComboBox;
+    zoneMode_->addItem("jak w całym obszarze", int(ZoneMode::None));
+    zoneMode_->addItem("stałe", int(ZoneMode::Constant));
+    zoneMode_->addItem("liniowo: środek → powierzchnia", int(ZoneMode::Linear));
+    zoneMode_->setToolTip("Własna funkcja zagęszczenia wewnątrz tej bryły.\n"
+                          "Poza bryłą obowiązują ustawienia z panelu Zagęszczenie.");
+    zoneLabel_ = new QLabel("h w bryle");
+    hCenter_ = makeSpin(0.001, 1e6, 0.02);
+    hCenter_->setDecimals(4);
+    hCenter_->setSingleStep(0.005);
+    hSurface_ = makeSpin(0.001, 1e6, 0.05);
+    hSurface_->setDecimals(4);
+    hSurface_->setSingleStep(0.005);
+    hCenterLabel_ = new QLabel;
+    hSurfaceLabel_ = new QLabel("h na powierzchni");
+
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     connect(buttons, &QDialogButtonBox::accepted, this, &ShapeDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
@@ -79,9 +106,16 @@ ShapeDialog::ShapeDialog(QWidget* parent) : QDialog(parent) {
     form->addRow(fileInfo_);
     form->addRow(centerLabel_, center);
     form->addRow(sizeLabel_, r_);
+    form->addRow(heightLabel_, height_);
+    form->addRow(axisLabel_, axis_);
+    form->addRow(zoneLabel_, zoneMode_);
+    form->addRow(hCenterLabel_, hCenter_);
+    form->addRow(hSurfaceLabel_, hSurface_);
     form->addRow(buttons);
 
     connect(kind_, &QComboBox::currentIndexChanged, this, &ShapeDialog::updateForKind);
+    connect(op_, &QComboBox::currentIndexChanged, this, &ShapeDialog::updateForKind);
+    connect(zoneMode_, &QComboBox::currentIndexChanged, this, &ShapeDialog::updateForKind);
     connect(browse, &QPushButton::clicked, this, &ShapeDialog::chooseFile);
     updateForKind();
 }
@@ -89,13 +123,30 @@ ShapeDialog::ShapeDialog(QWidget* parent) : QDialog(parent) {
 void ShapeDialog::updateForKind() {
     const auto kind = static_cast<ShapeKind>(kind_->currentData().toInt());
     const bool mesh = (kind == ShapeKind::Mesh);
+    const bool cylinder = (kind == ShapeKind::Cylinder);
 
     fileLabel_->setVisible(mesh);
     fileRow_->setVisible(mesh);
     fileInfo_->setVisible(mesh);
+    heightLabel_->setVisible(cylinder);
+    height_->setVisible(cylinder);
+    axisLabel_->setVisible(cylinder);
+    axis_->setVisible(cylinder);
+
+    // Własne h tylko dla brył dodawanych - wycinana bryła nie ma punktów.
+    const bool zoneAllowed = supportsZone(kind) && !op_->currentData().toBool();
+    const auto zone = static_cast<ZoneMode>(zoneMode_->currentData().toInt());
+    zoneLabel_->setVisible(zoneAllowed);
+    zoneMode_->setVisible(zoneAllowed);
+    hCenterLabel_->setVisible(zoneAllowed && zone != ZoneMode::None);
+    hCenter_->setVisible(zoneAllowed && zone != ZoneMode::None);
+    hCenterLabel_->setText(zone == ZoneMode::Linear ? "h w środku" : "h");
+    hSurfaceLabel_->setVisible(zoneAllowed && zone == ZoneMode::Linear);
+    hSurface_->setVisible(zoneAllowed && zone == ZoneMode::Linear);
 
     centerLabel_->setText(mesh ? "Przesunięcie" : "Środek");
-    sizeLabel_->setText(mesh ? "Skala" : kind == ShapeKind::Ball ? "Promień" : "Połowa krawędzi");
+    sizeLabel_->setText(mesh ? "Skala"
+                        : kind == ShapeKind::Box ? "Połowa krawędzi" : "Promień");
     adjustSize();
 }
 
@@ -154,6 +205,11 @@ void ShapeDialog::setSpec(const ShapeSpec& s) {
     cy_->setValue(s.cy);
     cz_->setValue(s.cz);
     r_->setValue(s.r);
+    height_->setValue(s.height);
+    axis_->setCurrentIndex(axis_->findData(s.axis));
+    zoneMode_->setCurrentIndex(zoneMode_->findData(int(s.zone.mode)));
+    hCenter_->setValue(s.zone.hCenter);
+    hSurface_->setValue(s.zone.hSurface);
     file_->setText(QString::fromStdString(s.file));
     fileOk_ = false;
     if (s.kind == ShapeKind::Mesh && !s.file.empty()) inspectFile(file_->text());
@@ -167,6 +223,15 @@ ShapeSpec ShapeDialog::spec() const {
     s.cy = cy_->value();
     s.cz = cz_->value();
     s.r = r_->value();
+    if (supportsZone(s.kind) && !s.subtract) {
+        s.zone.mode = static_cast<ZoneMode>(zoneMode_->currentData().toInt());
+        s.zone.hCenter = hCenter_->value();
+        s.zone.hSurface = hSurface_->value();
+    }
+    if (s.kind == ShapeKind::Cylinder) {
+        s.height = height_->value();
+        s.axis = axis_->currentData().toInt();
+    }
     if (s.kind == ShapeKind::Mesh) {
         s.file = file_->text().toStdString();
         s.meshVolume = meshVolume_;

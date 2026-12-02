@@ -31,6 +31,9 @@ private:
     QSpinBox* neighbors_ = nullptr;
     QLabel* hoverInfo_ = nullptr;
     QLabel* globalStats_ = nullptr;
+    QLabel* ratio_ = nullptr;
+    Histogram* globalHistogram_ = nullptr;
+    std::vector<double> globalDists_;
     std::vector<double> neighborDists_;
     int hoveredIndex_ = -1;
 };

@@ -16,6 +16,7 @@ QString kindName(ShapeKind k) {
         case ShapeKind::Ball: return "ball";
         case ShapeKind::Box:  return "box";
         case ShapeKind::Mesh: return "mesh";
+        case ShapeKind::Cylinder: return "cylinder";
     }
     return {};
 }
@@ -24,6 +25,7 @@ bool kindFromName(const QString& name, ShapeKind& k) {
     if (name == "ball") k = ShapeKind::Ball;
     else if (name == "box") k = ShapeKind::Box;
     else if (name == "mesh") k = ShapeKind::Mesh;
+    else if (name == "cylinder") k = ShapeKind::Cylinder;
     else return false;
     return true;
 }
@@ -55,10 +57,19 @@ bool saveProject(const QString& path, const ProjectState& state, QString& error)
             o["file"] = projectDir.relativeFilePath(QString::fromStdString(s.file));
             o["offset"] = vec3(s.cx, s.cy, s.cz);
             o["scale"] = s.r;
+        } else if (s.kind == ShapeKind::Cylinder) {
+            o["center"] = vec3(s.cx, s.cy, s.cz);
+            o["radius"] = s.r;
+            o["height"] = s.height;
+            o["axis"] = QString("xyz"[s.axis]);
         } else {
             o["center"] = vec3(s.cx, s.cy, s.cz);
             o[s.kind == ShapeKind::Ball ? "radius" : "halfEdge"] = s.r;
         }
+        if (s.zone.mode != ZoneMode::None)
+            o["zoneDensity"] = QJsonObject{
+                {"mode", s.zone.mode == ZoneMode::Linear ? "linear" : "constant"},
+                {"hCenter", s.zone.hCenter}, {"hSurface", s.zone.hSurface}};
         shapes.append(o);
     }
 
@@ -150,8 +161,19 @@ bool loadProject(const QString& path, ProjectState& state, QStringList& warnings
             else
                 warnings << QString("Siatka %1 (%2): %3")
                                 .arg(i + 1).arg(file, QString::fromStdString(meshError));
+        } else if (s.kind == ShapeKind::Cylinder) {
+            s.r = o["radius"].toDouble(0.5);
+            s.height = o["height"].toDouble(1.0);
+            const int axis = QString("xyz").indexOf(o["axis"].toString("z"));
+            s.axis = axis >= 0 ? axis : 2;
         } else {
             s.r = o[s.kind == ShapeKind::Ball ? "radius" : "halfEdge"].toDouble(0.5);
+        }
+        if (o.contains("zoneDensity")) {
+            const QJsonObject z = o["zoneDensity"].toObject();
+            s.zone.mode = z["mode"].toString() == "linear" ? ZoneMode::Linear : ZoneMode::Constant;
+            s.zone.hCenter = z["hCenter"].toDouble(s.zone.hCenter);
+            s.zone.hSurface = z["hSurface"].toDouble(s.zone.hSurface);
         }
         loaded.shapes.push_back(s);
     }
