@@ -16,13 +16,16 @@ struct PointCloud {
 enum class ShapeKind { Box, Ball, Mesh, Cylinder };
 
 // Własne h wewnątrz bryły (kula, sześcian, walec). Poza bryłami działa DensitySpec.
-//   Linear: h = hCenter w środku, liniowo do hSurface na powierzchni.
-enum class ZoneMode { None, Constant, Linear };
+//   Linear:  h = hCenter w środku, liniowo do hSurface na powierzchni.
+//   Formula: dowolny wzór h(x, y, z, s), s = odległość od powierzchni tej bryły
+//            (0 na powierzchni, rośnie w głąb) - nie od brzegu całego obszaru.
+enum class ZoneMode { None, Constant, Linear, Formula };
 
 struct ZoneDensity {
     ZoneMode mode = ZoneMode::None;
     double hCenter = 0.02;
     double hSurface = 0.05;
+    std::string formula = "0.02 + 0.05*s";
 };
 
 // Sześcian: r = połowa krawędzi. Siatka: (cx, cy, cz) = przesunięcie, r = skala.

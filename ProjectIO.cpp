@@ -68,8 +68,10 @@ bool saveProject(const QString& path, const ProjectState& state, QString& error)
         }
         if (s.zone.mode != ZoneMode::None)
             o["zoneDensity"] = QJsonObject{
-                {"mode", s.zone.mode == ZoneMode::Linear ? "linear" : "constant"},
-                {"hCenter", s.zone.hCenter}, {"hSurface", s.zone.hSurface}};
+                {"mode", s.zone.mode == ZoneMode::Linear    ? "linear"
+                         : s.zone.mode == ZoneMode::Formula ? "formula" : "constant"},
+                {"hCenter", s.zone.hCenter}, {"hSurface", s.zone.hSurface},
+                {"formula", QString::fromStdString(s.zone.formula)}};
         shapes.append(o);
     }
 
@@ -171,9 +173,12 @@ bool loadProject(const QString& path, ProjectState& state, QStringList& warnings
         }
         if (o.contains("zoneDensity")) {
             const QJsonObject z = o["zoneDensity"].toObject();
-            s.zone.mode = z["mode"].toString() == "linear" ? ZoneMode::Linear : ZoneMode::Constant;
+            const QString mode = z["mode"].toString();
+            s.zone.mode = mode == "linear"    ? ZoneMode::Linear
+                        : mode == "formula"   ? ZoneMode::Formula : ZoneMode::Constant;
             s.zone.hCenter = z["hCenter"].toDouble(s.zone.hCenter);
             s.zone.hSurface = z["hSurface"].toDouble(s.zone.hSurface);
+            s.zone.formula = z["formula"].toString(QString::fromStdString(s.zone.formula)).toStdString();
         }
         loaded.shapes.push_back(s);
     }

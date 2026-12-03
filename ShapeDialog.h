@@ -22,6 +22,7 @@ public:
 private:
     void updateForKind();
     void chooseFile();
+    bool checkFormula();
     bool inspectFile(const QString& path);
 
     QComboBox* kind_ = nullptr;
@@ -43,6 +44,9 @@ private:
     QLabel* zoneLabel_ = nullptr;
     QLabel* hCenterLabel_ = nullptr;
     QLabel* hSurfaceLabel_ = nullptr;
+    QLineEdit* formula_ = nullptr;
+    QLabel* formulaLabel_ = nullptr;
+    QLabel* formulaInfo_ = nullptr;
 
     QWidget* fileRow_ = nullptr;
     QLabel* fileLabel_ = nullptr;

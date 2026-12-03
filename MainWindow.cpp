@@ -46,6 +46,7 @@ QString zoneText(const ZoneDensity& z) {
     switch (z.mode) {
         case ZoneMode::Constant: return QString("   h=%1").arg(z.hCenter);
         case ZoneMode::Linear:   return QString("   h: %1→%2").arg(z.hCenter).arg(z.hSurface);
+        case ZoneMode::Formula:  return QString("   h=%1").arg(QString::fromStdString(z.formula));
         case ZoneMode::None:     break;
     }
     return {};

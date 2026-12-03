@@ -1,5 +1,6 @@
 #include "ShapeDialog.h"
 #include "Density.h"
+#include "Expression.h"
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QLabel>
@@ -13,6 +14,9 @@
 #include <QMessageBox>
 
 namespace {
+
+const char* kFormulaHelp = "zmienne: x, y, z, s (s = odległość od powierzchni tej bryły)\n"
+                           "funkcje: sin cos exp log sqrt abs min max pow tanh, stałe: pi e";
 
 QDoubleSpinBox* makeSpin(double min, double max, double value) {
     auto* s = new QDoubleSpinBox;
@@ -83,6 +87,7 @@ ShapeDialog::ShapeDialog(QWidget* parent) : QDialog(parent) {
     zoneMode_->addItem("jak w całym obszarze", int(ZoneMode::None));
     zoneMode_->addItem("stałe", int(ZoneMode::Constant));
     zoneMode_->addItem("liniowo: środek → powierzchnia", int(ZoneMode::Linear));
+    zoneMode_->addItem("własny wzór", int(ZoneMode::Formula));
     zoneMode_->setToolTip("Własna funkcja zagęszczenia wewnątrz tej bryły.\n"
                           "Poza bryłą obowiązują ustawienia z panelu Zagęszczenie.");
     zoneLabel_ = new QLabel("h w bryle");
@@ -94,6 +99,10 @@ ShapeDialog::ShapeDialog(QWidget* parent) : QDialog(parent) {
     hSurface_->setSingleStep(0.005);
     hCenterLabel_ = new QLabel;
     hSurfaceLabel_ = new QLabel("h na powierzchni");
+    formula_ = new QLineEdit(QString::fromStdString(ZoneDensity().formula));
+    formulaLabel_ = new QLabel("h(x, y, z, s) =");
+    formulaInfo_ = new QLabel(kFormulaHelp);
+    formulaInfo_->setWordWrap(true);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     connect(buttons, &QDialogButtonBox::accepted, this, &ShapeDialog::accept);
@@ -111,12 +120,15 @@ ShapeDialog::ShapeDialog(QWidget* parent) : QDialog(parent) {
     form->addRow(zoneLabel_, zoneMode_);
     form->addRow(hCenterLabel_, hCenter_);
     form->addRow(hSurfaceLabel_, hSurface_);
+    form->addRow(formulaLabel_, formula_);
+    form->addRow(formulaInfo_);
     form->addRow(buttons);
 
     connect(kind_, &QComboBox::currentIndexChanged, this, &ShapeDialog::updateForKind);
     connect(op_, &QComboBox::currentIndexChanged, this, &ShapeDialog::updateForKind);
     connect(zoneMode_, &QComboBox::currentIndexChanged, this, &ShapeDialog::updateForKind);
     connect(browse, &QPushButton::clicked, this, &ShapeDialog::chooseFile);
+    connect(formula_, &QLineEdit::textChanged, this, &ShapeDialog::checkFormula);
     updateForKind();
 }
 
@@ -138,11 +150,16 @@ void ShapeDialog::updateForKind() {
     const auto zone = static_cast<ZoneMode>(zoneMode_->currentData().toInt());
     zoneLabel_->setVisible(zoneAllowed);
     zoneMode_->setVisible(zoneAllowed);
-    hCenterLabel_->setVisible(zoneAllowed && zone != ZoneMode::None);
-    hCenter_->setVisible(zoneAllowed && zone != ZoneMode::None);
+    const bool numeric = zone == ZoneMode::Constant || zone == ZoneMode::Linear;
+    hCenterLabel_->setVisible(zoneAllowed && numeric);
+    hCenter_->setVisible(zoneAllowed && numeric);
     hCenterLabel_->setText(zone == ZoneMode::Linear ? "h w środku" : "h");
     hSurfaceLabel_->setVisible(zoneAllowed && zone == ZoneMode::Linear);
     hSurface_->setVisible(zoneAllowed && zone == ZoneMode::Linear);
+    const bool formula = zoneAllowed && zone == ZoneMode::Formula;
+    formulaLabel_->setVisible(formula);
+    formula_->setVisible(formula);
+    formulaInfo_->setVisible(formula);
 
     centerLabel_->setText(mesh ? "Przesunięcie" : "Środek");
     sizeLabel_->setText(mesh ? "Skala"
@@ -186,6 +203,16 @@ bool ShapeDialog::inspectFile(const QString& path) {
     return true;
 }
 
+bool ShapeDialog::checkFormula() {
+    Expression e;
+    std::string err;
+    const bool ok = e.parse(formula_->text().toStdString(), err);
+    formula_->setStyleSheet(ok ? "" : "QLineEdit { background: #ffd6d6; }");
+    formula_->setToolTip(ok ? "" : QString::fromStdString(err));
+    formulaInfo_->setText(ok ? QString(kFormulaHelp) : "Błąd: " + QString::fromStdString(err));
+    return ok;
+}
+
 void ShapeDialog::accept() {
     const auto kind = static_cast<ShapeKind>(kind_->currentData().toInt());
     if (kind == ShapeKind::Mesh && !fileOk_) {
@@ -193,6 +220,12 @@ void ShapeDialog::accept() {
                              file_->text().isEmpty() ? "Wybierz plik siatki."
                                                      : "Wybrany plik nie nadaje się do użycia.\n" +
                                                            fileInfo_->text());
+        return;
+    }
+    const bool zoneFormula = supportsZone(kind) && !op_->currentData().toBool() &&
+                             zoneMode_->currentData().toInt() == int(ZoneMode::Formula);
+    if (zoneFormula && !checkFormula()) {
+        QMessageBox::warning(this, "Wzór h", "Wzór h w bryle jest błędny.\n" + formula_->toolTip());
         return;
     }
     QDialog::accept();
@@ -210,6 +243,7 @@ void ShapeDialog::setSpec(const ShapeSpec& s) {
     zoneMode_->setCurrentIndex(zoneMode_->findData(int(s.zone.mode)));
     hCenter_->setValue(s.zone.hCenter);
     hSurface_->setValue(s.zone.hSurface);
+    formula_->setText(QString::fromStdString(s.zone.formula));
     file_->setText(QString::fromStdString(s.file));
     fileOk_ = false;
     if (s.kind == ShapeKind::Mesh && !s.file.empty()) inspectFile(file_->text());
@@ -227,6 +261,7 @@ ShapeSpec ShapeDialog::spec() const {
         s.zone.mode = static_cast<ZoneMode>(zoneMode_->currentData().toInt());
         s.zone.hCenter = hCenter_->value();
         s.zone.hSurface = hSurface_->value();
+        s.zone.formula = formula_->text().toStdString();
     }
     if (s.kind == ShapeKind::Cylinder) {
         s.height = height_->value();
