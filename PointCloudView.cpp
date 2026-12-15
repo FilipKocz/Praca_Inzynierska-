@@ -19,6 +19,8 @@ void main() {
     gl_PointSize = uPointSize;
     if (aType < 0.0)
         vColor = vec3(0.85, 0.25, 0.20);   // brzeg
+    else if (aType > 1.5)
+        vColor = vec3(0.65, 0.40, 0.90);   // siatka (dyskretyzacja hybrydowa)
     else if (aOverlap >= 2.0)
         vColor = vec3(0.25, 0.80, 0.35);   // część wspólna
     else
@@ -78,6 +80,8 @@ PointCloudView::~PointCloudView() {
     vao_.destroy();
     hlVbo_.destroy();
     hlVao_.destroy();
+    shapeVbo_.destroy();
+    shapeVao_.destroy();
     doneCurrent();
 }
 
@@ -121,6 +125,16 @@ void PointCloudView::initializeGL() {
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
     hlVao_.release();
     hlVbo_.release();
+
+    shapeVao_.create();
+    shapeVao_.bind();
+    shapeVbo_.create();
+    shapeVbo_.bind();
+    shapeVbo_.setUsagePattern(QOpenGLBuffer::DynamicDraw);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+    shapeVao_.release();
+    shapeVbo_.release();
 }
 
 void PointCloudView::resizeGL(int, int) {}
@@ -156,6 +170,7 @@ void PointCloudView::setPointCloud(const PointCloud& pc, bool fitCamera) {
 
     hovered_ = -2;      // wymusza odświeżenie, nawet jeśli wynik to znów -1
     setHovered(-1);     // stare indeksy nie pasują do nowej chmury
+    setShapeHighlight({});
 
     dirty_ = true;
     update();
@@ -219,6 +234,27 @@ void PointCloudView::paintGL() {
         hlVbo_.allocate(hlData_.data(), static_cast<int>(hlData_.size() * sizeof(float)));
         hlVbo_.release();
         hlDirty_ = false;
+    }
+    if (shapeDirty_) {
+        shapeVbo_.bind();
+        shapeVbo_.allocate(shapeData_.data(), static_cast<int>(shapeData_.size() * sizeof(float)));
+        shapeVbo_.release();
+        shapeCount_ = static_cast<int>(shapeData_.size() / 3);
+        shapeDirty_ = false;
+    }
+    if (shapeCount_ > 0) {
+        // Punkty wskazanej figury - bez testu głębi, widoczne także przez inne punkty.
+        glDisable(GL_DEPTH_TEST);
+        hlProgram_.bind();
+        hlProgram_.setUniformValue("uMVP", mvp);
+        hlProgram_.setUniformValue("uRound", GLint(1));
+        hlProgram_.setUniformValue("uPointSize", pointSize_ * 1.3f * dpr);
+        hlProgram_.setUniformValue("uColor", QVector3D(0.25f, 0.95f, 0.95f));
+        shapeVao_.bind();
+        glDrawArrays(GL_POINTS, 0, shapeCount_);
+        shapeVao_.release();
+        hlProgram_.release();
+        glEnable(GL_DEPTH_TEST);
     }
     if (hovered_ < 0) return;
 
@@ -330,6 +366,17 @@ void PointCloudView::setNeighborCount(int k) {
     const int current = hovered_;
     hovered_ = -2;
     setHovered(current);
+}
+
+void PointCloudView::setShapeHighlight(const std::vector<int>& indices) {
+    if (indices.empty() && shapeData_.empty() && shapeCount_ == 0) return;
+    shapeData_.clear();
+    const int n = static_cast<int>(positions_.size() / 3);
+    for (int i : indices)
+        if (i >= 0 && i < n)
+            shapeData_.insert(shapeData_.end(), {positions_[3*i], positions_[3*i+1], positions_[3*i+2]});
+    shapeDirty_ = true;
+    update();
 }
 
 void PointCloudView::leaveEvent(QEvent*) {

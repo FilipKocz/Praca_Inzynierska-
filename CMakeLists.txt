@@ -61,7 +61,11 @@ add_executable(viewer
     Density.h Density.cpp
     DensityPanel.h DensityPanel.cpp
     MetricsPanel.h MetricsPanel.cpp
+    hybrid/HybridFill_fwd.hpp hybrid/HybridFill.hpp
 )
+
+# Dyskretyzacja hybrydowa - nagłówki HybridFill poza Medusą (nie zmieniamy submodułu).
+target_include_directories(viewer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/hybrid)
 
 target_link_libraries(viewer PRIVATE
     Qt6::Widgets

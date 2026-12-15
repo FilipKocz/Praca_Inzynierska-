@@ -57,7 +57,7 @@ bool supportsZone(ShapeKind kind) { return kind != ShapeKind::Mesh; }
 namespace {
 
 // t = 0 w środku bryły, t = 1 na powierzchni, t > 1 na zewnątrz.
-double zoneT(const ShapeSpec& s, double x, double y, double z) {
+double zoneT(const ShapeGeometry& s, double x, double y, double z) {
     const double d[3] = {x - s.cx, y - s.cy, z - s.cz};
     switch (s.kind) {
     case ShapeKind::Ball:
@@ -76,7 +76,7 @@ double zoneT(const ShapeSpec& s, double x, double y, double z) {
 
 // Odległość punktu (wewnątrz bryły) od jej powierzchni: 0 na powierzchni, rośnie w głąb.
 // To jest s we wzorze h bryły - zależy tylko od tej bryły, nie od całego obszaru.
-double zoneS(const ShapeSpec& s, double x, double y, double z) {
+double zoneS(const ShapeGeometry& s, double x, double y, double z) {
     const double d[3] = {x - s.cx, y - s.cy, z - s.cz};
     switch (s.kind) {
     case ShapeKind::Ball:
@@ -95,29 +95,25 @@ double zoneS(const ShapeSpec& s, double x, double y, double z) {
 
 }  // namespace
 
-DensityFunction makeDensity(const DensitySpec& spec, const std::vector<ShapeSpec>& shapes) {
+DensityFunction makeDensity(const DensitySpec& spec, const std::vector<ZoneShapeSpec>& zones) {
     const DensityFunction base = makeDensity(spec);
-    std::vector<ShapeSpec> zones;
     std::vector<Expression> exprs;   // exprs[i] - wzór dla zones[i] (pusty, gdy tryb != Formula)
-    int number = 0;
-    for (const ShapeSpec& s : shapes) {
-        ++number;
-        if (s.subtract || !supportsZone(s.kind) || s.zone.mode == ZoneMode::None) continue;
+    for (size_t i = 0; i < zones.size(); ++i) {
         Expression e;
-        if (s.zone.mode == ZoneMode::Formula) {
+        if (zones[i].zone.mode == ZoneMode::Formula) {
             std::string error;
-            if (!e.parse(s.zone.formula, error))
-                throw std::runtime_error("Błąd we wzorze h bryły nr " + std::to_string(number) +
-                                         ": " + error);
+            if (!e.parse(zones[i].zone.formula, error))
+                throw std::runtime_error("Błąd we wzorze h figury z własnym h nr " +
+                                         std::to_string(i + 1) + ": " + error);
         }
-        zones.push_back(s);
         exprs.push_back(e);
     }
     if (zones.empty()) return base;
 
     return [base, zones, exprs](double x, double y, double z, double s) {
-        // Gdy bryły z własnym h nachodzą na siebie, wygrywa niższa na liście brył.
+        // Gdy figury z własnym h nachodzą na siebie, wygrywa niższa na liście.
         for (size_t i = zones.size(); i-- > 0;) {
+            if (!supportsZone(zones[i].kind)) continue;
             const double t = zoneT(zones[i], x, y, z);
             if (t > 1.0) continue;
             const ZoneDensity& zd = zones[i].zone;
@@ -128,19 +124,19 @@ DensityFunction makeDensity(const DensitySpec& spec, const std::vector<ShapeSpec
                 const double sz = std::max(0.0, zoneS(zones[i], x, y, z));
                 return checkH(exprs[i].eval(x, y, z, sz), x, y, z, sz);
             }
-            case ZoneMode::None:     break;
+            case ZoneMode::None:     break;   // traktujemy jak h projektu
             }
         }
         return base(x, y, z, s);
     };
 }
 
-double estimatePointCount(const std::vector<ShapeSpec>& shapes, const DensitySpec& density) {
-    for (const ShapeSpec& s : shapes)
-        if (s.zone.mode != ZoneMode::None) return 0.0;   // sprawdza dopiero Discretizer
+double estimatePointCount(const Scene& scene, const DensitySpec& density) {
+    // Własne h i krok siatki hybrydowej mogą być dowolnie małe - sprawdza dopiero Discretizer.
+    if (!scene.zones.empty() || !scene.hybrids.empty()) return 0.0;
 
     double volume = 0.0, area = 0.0;
-    for (const ShapeSpec& s : shapes) {
+    for (const ShapeSpec& s : scene.shapes) {
         if (s.subtract) continue;
         switch (s.kind) {
         case ShapeKind::Ball:

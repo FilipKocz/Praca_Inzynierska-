@@ -8,8 +8,8 @@ using DensityFunction = std::function<double(double x, double y, double z, doubl
 // gdy h wyjdzie <= 0 albo NaN - inaczej GeneralFill zapętliłby się.
 DensityFunction makeDensity(const DensitySpec& spec);
 
-// Jak wyżej, ale wewnątrz brył z własnym h (ShapeSpec::zone) obowiązuje ich funkcja.
-DensityFunction makeDensity(const DensitySpec& spec, const std::vector<ShapeSpec>& shapes);
+// Jak wyżej, ale wewnątrz figur z własnym h obowiązuje ich funkcja, a nie h projektu.
+DensityFunction makeDensity(const DensitySpec& spec, const std::vector<ZoneShapeSpec>& zones);
 
-// Bryła, dla której ZoneDensity ma sens.
+// Kształt, dla którego da się policzyć własne h / obszar hybrydowy (bez siatek STL).
 bool supportsZone(ShapeKind kind);

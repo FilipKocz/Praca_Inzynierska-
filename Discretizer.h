@@ -6,7 +6,7 @@
 
 struct PointCloud {
     std::vector<double> xyz;      // double, bo idzie do eksportu (float: ~7 cyfr)
-    std::vector<int>    type;     // <0 brzeg, >0 wnętrze
+    std::vector<int>    type;     // <0 brzeg, 1 wnętrze nieregularne, 2 wnętrze w siatce (hybryda)
     std::vector<double> normals;  // nx,ny,nz; zewnętrzna normalna brzegu, 0 dla wnętrza
     std::vector<int>    overlap;  // w ilu bryłach leży punkt
     std::vector<double> nnDist;   // d_min: odległość do najbliższego sąsiada
@@ -28,18 +28,44 @@ struct ZoneDensity {
     std::string formula = "0.02 + 0.05*s";
 };
 
+// Geometria figury - wspólna dla wszystkich trzech rodzajów figur.
 // Sześcian: r = połowa krawędzi. Siatka: (cx, cy, cz) = przesunięcie, r = skala.
 // Walec: r = promień, height = wysokość, axis = oś walca (0 = x, 1 = y, 2 = z).
-struct ShapeSpec {
+struct ShapeGeometry {
     ShapeKind kind = ShapeKind::Ball;
-    bool subtract = false;
     double cx = 0.0, cy = 0.0, cz = 0.0;
     double r = 0.5;
     double height = 1.0;   // tylko walec
     int axis = 2;          // tylko walec
-    ZoneDensity zone;
-    std::string file;
+    std::string file;      // tylko siatka
     double meshVolume = 0.0;   // w skali 1
+};
+
+// 1. Zwykła figura: dodawana do obszaru albo z niego wycinana, h z panelu Zagęszczenie.
+struct ShapeSpec : ShapeGeometry {
+    bool subtract = false;
+};
+
+// 2. Figura z własnym h: normalna część obszaru (zawsze dodawana), ale wewnątrz niej
+//    obowiązuje jej własna funkcja h zamiast h całego projektu. Kula, sześcian, walec.
+struct ZoneShapeSpec : ShapeGeometry {
+    ZoneDensity zone{ZoneMode::Constant};
+};
+
+// 3. Obszar dyskretyzacji hybrydowej: figura pomocnicza, która nie należy do obszaru
+//    (nie ma brzegu ani punktów). Wewnątrz niej - i dalej od brzegu obszaru niż layer -
+//    regularna siatka sześcienna o kroku gridStep (HybridFill). Kula, sześcian, walec.
+struct HybridShapeSpec : ShapeGeometry {
+    double gridStep = 0.05;
+    double layer = 0.1;
+};
+
+// Cała scena: trzy osobne listy figur.
+struct Scene {
+    std::vector<ShapeSpec> shapes;
+    std::vector<ZoneShapeSpec> zones;
+    std::vector<HybridShapeSpec> hybrids;
+    bool empty() const { return shapes.empty() && zones.empty() && hybrids.empty(); }
 };
 
 struct MeshInfo {
@@ -65,13 +91,21 @@ struct DensitySpec {
     std::string formula = "0.02 + 0.1*s";
 };
 
+constexpr int kGridType = 2;
+
 // Wartość profilu (tryb Profile) - wspólna dla Medusy i wykresu w GUI.
 double profileH(const DensitySpec& d, double s);
 
-// Bryły łączone w kolejności listy, jak `a - b + c` w Medusie.
+// Obszar = suma figur z własnym h, potem zwykłe figury w kolejności listy (`a - b + c`),
+// więc wycięcia z listy zwykłych figur wycinają też figury z własnym h.
+// Obszary hybrydowe nie zmieniają kształtu obszaru, tylko sposób wypełnienia.
 // Rzuca std::runtime_error, gdy wzór jest błędny albo punktów byłoby więcej niż maxPoints.
-PointCloud discretize(const std::vector<ShapeSpec>& shapes, const DensitySpec& density,
-                      double maxPoints);
+PointCloud discretize(const Scene& scene, const DensitySpec& density, double maxPoints);
 
-// Szybki szacunek przed uruchomieniem Medusy; 0 = nie da się oszacować (wzór).
-double estimatePointCount(const std::vector<ShapeSpec>& shapes, const DensitySpec& density);
+// Szybki szacunek przed uruchomieniem Medusy; 0 = nie da się oszacować
+// (wzór, figury z własnym h, obszary hybrydowe - wtedy sprawdza dopiero discretize).
+double estimatePointCount(const Scene& scene, const DensitySpec& density);
+
+// Indeksy punktów chmury leżących w figurze (wnętrze i powierzchnia) - do podświetlania.
+// Pusty wynik, gdy figury nie da się zbudować (np. brak pliku STL).
+std::vector<int> pointsInShape(const ShapeGeometry& shape, const PointCloud& pc);

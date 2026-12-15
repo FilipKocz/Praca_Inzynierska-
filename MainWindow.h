@@ -4,11 +4,15 @@
 #include <QTimer>
 #include <QElapsedTimer>
 #include <vector>
+#include <map>
+#include <utility>
 #include "Discretizer.h"
 #include "ProjectIO.h"
+#include "ShapeDialog.h"
 
 class PointCloudView;
 class QListWidget;
+class QTabWidget;
 class QDoubleSpinBox;
 class QSlider;
 class QLabel;
@@ -38,22 +42,28 @@ private:
     ProjectState currentState() const;
     void applyState(const ProjectState& state);
 
-    void addShape(ShapeKind kind);
-    void editShape();
-    void removeShape();
-    void moveShape(int delta);   // -1 w górę, +1 w dół
+    // Każda operacja działa na liście z bieżącej zakładki (role).
+    QWidget* buildShapeTab(ShapeRole role);
+    void addShape(ShapeRole role, ShapeKind kind);
+    void editShape(ShapeRole role);
+    void removeShape(ShapeRole role);
+    void moveShape(ShapeRole role, int delta);   // -1 w górę, +1 w dół
+    int listSize(ShapeRole role) const;
     void shapesChanged();
     void startJob();
     void onJobFinished();
+    void setHoveredShape(ShapeRole role, int row);   // row = -1: kursor poza figurami
+    void updateShapeHighlight();
 
     PointCloudView* view_ = nullptr;
-    QListWidget* list_ = nullptr;
+    QTabWidget* tabs_ = nullptr;
+    QListWidget* lists_[3] = {nullptr, nullptr, nullptr};   // indeks = int(ShapeRole)
     DensityPanel* density_ = nullptr;
     MetricsPanel* metrics_ = nullptr;
     QSlider* pointSize_ = nullptr;
     QLabel* status_ = nullptr;
 
-    std::vector<ShapeSpec> shapes_;
+    Scene scene_;   // trzy osobne listy: zwykłe bryły, bryły z własnym h, obszary hybrydowe
 
     QTimer debounce_;
     QFutureWatcher<PointCloud> watcher_;
@@ -66,4 +76,9 @@ private:
     bool cloudUpToDate_ = true;     // czy lastCloud_ odpowiada obecnym ustawieniom
     QString projectPath_;
     bool loading_ = false;          // przy wczytywaniu projektu nie oznaczamy zmian
+
+    // Figura wskazana myszą na liście - jej punkty są podświetlane w widoku.
+    ShapeRole hoverRole_ = ShapeRole::Normal;
+    int hoverRow_ = -1;
+    std::map<std::pair<int, int>, std::vector<int>> hoverCache_;   // (rola, wiersz) -> punkty
 };

@@ -10,11 +10,13 @@
 #include <medusa/bits/domains/PolyhedronShape.hpp>
 #include <medusa/bits/domains/GeneralFill.hpp>
 #include <medusa/bits/spatial_search/KDTree.hpp>
+#include "HybridFill.hpp"   // katalog hybrid/ (CMakeLists.txt), te same pliki co w test_hybrid
 
 #include "CylinderShape.h"
 #include "Density.h"
 #include "MeshIO.h"
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <random>
@@ -25,7 +27,7 @@ using namespace mm;
 
 namespace {
 
-std::unique_ptr<DomainShape<Vec3d>> makeShape(const ShapeSpec& s) {
+std::unique_ptr<DomainShape<Vec3d>> makeShape(const ShapeGeometry& s) {
     const Vec3d c(s.cx, s.cy, s.cz);
     switch (s.kind) {
     case ShapeKind::Box: {
@@ -97,18 +99,26 @@ void removeDegenerateBoundary(DomainDiscretization<Vec3d>& d, const DomainShape<
 
 }  // namespace
 
-PointCloud discretize(const std::vector<ShapeSpec>& shapes, const DensitySpec& density,
-                      double maxPoints) {
-    if (shapes.empty()) return {};
-
-    // Osobno, żeby potem policzyć, w ilu bryłach leży punkt.
+PointCloud discretize(const Scene& scene, const DensitySpec& density, double maxPoints) {
+    // Figury tworzące obszar (zwykłe + z własnym h). Osobno, żeby potem policzyć,
+    // w ilu bryłach leży punkt. added[i] = false dla figur wycinanych.
     std::vector<std::unique_ptr<DomainShape<Vec3d>>> parts;
-    for (const ShapeSpec& s : shapes) parts.push_back(makeShape(s));
+    std::vector<bool> added;
+    for (const ZoneShapeSpec& z : scene.zones) {
+        parts.push_back(makeShape(z));
+        added.push_back(true);
+    }
+    for (const ShapeSpec& s : scene.shapes) {
+        parts.push_back(makeShape(s));
+        added.push_back(!s.subtract);
+    }
+    if (parts.empty()) return {};
 
+    // Najpierw suma figur z własnym h, potem zwykłe figury w kolejności listy.
     // ShapeUnion / ShapeDifference kopiują argumenty, więc domain można nadpisać.
     std::unique_ptr<DomainShape<Vec3d>> domain;
     for (size_t i = 0; i < parts.size(); ++i) {
-        if (!shapes[i].subtract) {
+        if (added[i]) {
             if (!domain) domain.reset(parts[i]->clone());
             else domain = std::make_unique<ShapeUnion<Vec3d>>(*domain, *parts[i]);
         } else if (domain) {
@@ -117,7 +127,14 @@ PointCloud discretize(const std::vector<ShapeSpec>& shapes, const DensitySpec& d
     }
     if (!domain) return {};
 
-    const DensityFunction h = makeDensity(density, shapes);
+    // Obszary hybrydowe: tylko kształty do testu contains(), nie wchodzą do obszaru.
+    std::vector<std::unique_ptr<DomainShape<Vec3d>>> hybridParts;
+    for (const HybridShapeSpec& hs : scene.hybrids) {
+        if (!(hs.gridStep > 0.0)) throw std::runtime_error("Krok siatki musi być dodatni.");
+        hybridParts.push_back(makeShape(hs));
+    }
+
+    const DensityFunction h = makeDensity(density, scene.zones);
 
     // Na brzegu s = 0.
     DomainDiscretization<Vec3d> d = domain->discretizeBoundaryWithDensity(
@@ -131,16 +148,44 @@ PointCloud discretize(const std::vector<ShapeSpec>& shapes, const DensitySpec& d
     // Działa dla każdego kształtu, także STL i wycięć; błąd s jest rzędu h przy brzegu.
     // Drzewo kopiuje punkty, więc węzły dodawane przez GeneralFill go nie zmieniają.
     const KDTree<Vec3d> boundaryTree(d.positions());
+    const auto boundaryDist = [&](const Vec3d& p) {
+        return std::sqrt(boundaryTree.query(p).second[0]);
+    };
     const std::function<double(const Vec3d&)> hFill = [&](const Vec3d& p) {
-        const double s = std::sqrt(boundaryTree.query(p).second[0]);
-        return h(p[0], p[1], p[2], s);
+        return h(p[0], p[1], p[2], boundaryDist(p));
     };
 
-    checkPointCount(*domain, hFill, d.size(), maxPoints);
-
-    GeneralFill<Vec3d> fill;
-    fill.seed(42);
-    fill(d, hFill);
+    if (hybridParts.empty()) {
+        checkPointCount(*domain, hFill, d.size(), maxPoints);
+        GeneralFill<Vec3d> fill;
+        fill.seed(42);
+        fill(d, hFill, 1);
+    } else {
+        // Dyskretyzacja hybrydowa jak w test_hybrid: HybridFill z funkcją isGrid(p).
+        // Siatka tylko wewnątrz obszarów hybrydowych i dalej od brzegu obszaru niż ich warstwa;
+        // reszta (także warstwa przy brzegu w obszarze hybrydowym) - punkty rozrzucone z h.
+        // HybridFill bierze krok siatki z h, więc w siatce podajemy h = krok siatki.
+        // Gdy obszary hybrydowe nachodzą na siebie, wygrywa niższy na liście.
+        const auto gridRegion = [&](const Vec3d& p) -> const HybridShapeSpec* {
+            for (size_t i = hybridParts.size(); i-- > 0;) {
+                if (!hybridParts[i]->contains(p)) continue;
+                const HybridShapeSpec& hs = scene.hybrids[i];
+                const double layer = std::max(hs.layer, hs.gridStep);
+                return boundaryDist(p) > layer ? &hs : nullptr;
+            }
+            return nullptr;
+        };
+        const auto isGrid = [&](const Vec3d& p) { return gridRegion(p) != nullptr; };
+        const std::function<double(const Vec3d&)> hHybrid = [&](const Vec3d& p) {
+            const HybridShapeSpec* hs = gridRegion(p);
+            return hs ? hs->gridStep : hFill(p);
+        };
+        checkPointCount(*domain, hHybrid, d.size(), maxPoints);
+        HybridFill<Vec3d> fill;
+        fill.seed(42);
+        fill.maxPoints(static_cast<int>(maxPoints));
+        fill(d, hHybrid, isGrid, 1, kGridType);   // 1 = rozrzucone, kGridType = regularne
+    }
 
     PointCloud pc;
     const int n = d.size();
@@ -164,7 +209,7 @@ PointCloud discretize(const std::vector<ShapeSpec>& shapes, const DensitySpec& d
         // Tylko bryły dodawane - wycinane nie tworzą części wspólnej.
         int count = 0;
         for (size_t k = 0; k < parts.size(); ++k)
-            if (!shapes[k].subtract && parts[k]->contains(p)) ++count;
+            if (added[k] && parts[k]->contains(p)) ++count;
         pc.overlap.push_back(count);
     }
 
@@ -177,4 +222,38 @@ PointCloud discretize(const std::vector<ShapeSpec>& shapes, const DensitySpec& d
             pc.nnDist[i] = std::sqrt(allTree.query(d.pos(i), 2).second[1]);
     }
     return pc;
+}
+
+std::vector<int> pointsInShape(const ShapeGeometry& shape, const PointCloud& pc) {
+    std::vector<int> result;
+    std::unique_ptr<DomainShape<Vec3d>> s;
+    try {
+        s = makeShape(shape);
+    } catch (const std::exception&) {
+        return result;
+    }
+    if (!s) return result;
+
+    // Mały margines, żeby punkty brzegu leżące na powierzchni figury też się liczyły.
+    const auto [lo, hi] = s->bbox();
+    const double tol = 1e-7 * std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 1e-12});
+    s->setMargin(tol);
+
+    for (int i = 0; i < pc.size(); ++i) {
+        const Vec3d p(pc.xyz[3*i], pc.xyz[3*i+1], pc.xyz[3*i+2]);
+        bool inBox = true;   // szybkie odrzucenie poza prostopadłościanem otaczającym
+        for (int k = 0; k < 3; ++k)
+            if (p[k] < lo[k] - tol || p[k] > hi[k] + tol) inBox = false;
+        if (!inBox) continue;
+        bool in = s->contains(p);
+        // Siatka STL ignoruje margines: punkt brzegu przesuwamy minimalnie wzdłuż normalnej
+        // (w obie strony - przy wycięciu normalna obszaru wskazuje do wnętrza figury).
+        if (!in && pc.type[i] < 0 && pc.normals.size() == pc.xyz.size()) {
+            const Vec3d n(pc.normals[3*i], pc.normals[3*i+1], pc.normals[3*i+2]);
+            const double step = 100.0 * tol;
+            in = s->contains(p - step * n) || s->contains(p + step * n);
+        }
+        if (in) result.push_back(i);
+    }
+    return result;
 }

@@ -12,6 +12,7 @@
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QDockWidget>
+#include <QTabWidget>
 #include <QtConcurrent>
 #include <QStringList>
 #include <QException>
@@ -22,6 +23,8 @@
 #include <QStatusBar>
 #include <QCloseEvent>
 #include <QDir>
+#include <QEvent>
+#include <functional>
 #include "PointExport.h"
 #include <exception>
 #include <algorithm>
@@ -31,47 +34,63 @@ namespace {
 
 constexpr double kMaxPoints = 3e6;
 
-QString shapeName(const std::vector<ShapeSpec>& shapes, size_t index) {
-    const ShapeKind kind = shapes[index].kind;
+const char* kNoShapes = "Brak brył. Dodaj kulę, sześcian, walec albo wczytaj plik STL.";
+
+QString kindName(ShapeKind kind) {
+    return kind == ShapeKind::Ball ? "Kula"
+         : kind == ShapeKind::Box ? "Sześcian"
+         : kind == ShapeKind::Cylinder ? "Walec" : "Siatka";
+}
+
+// Nazwa z numerem w obrębie jednej listy, np. "Kula 2".
+template <typename T>
+QString shapeName(const std::vector<T>& list, size_t index) {
+    const ShapeKind kind = list[index].kind;
     int number = 0;
     for (size_t i = 0; i <= index; ++i)
-        if (shapes[i].kind == kind) ++number;
-    const char* base = kind == ShapeKind::Ball ? "Kula"
-                     : kind == ShapeKind::Box ? "Sześcian"
-                     : kind == ShapeKind::Cylinder ? "Walec" : "Siatka";
-    return QString("%1 %2").arg(base).arg(number);
+        if (list[i].kind == kind) ++number;
+    return QString("%1 %2").arg(kindName(kind)).arg(number);
+}
+
+// Wymiary figury, bez nazwy i operacji.
+QString geometryText(const ShapeGeometry& s) {
+    const QString center = QString("(%1, %2, %3)").arg(s.cx).arg(s.cy).arg(s.cz);
+    if (s.kind == ShapeKind::Mesh)
+        return QString("%1   przes.=%2   skala=%3")
+            .arg(QFileInfo(QString::fromStdString(s.file)).fileName(), center).arg(s.r);
+    if (s.kind == ShapeKind::Cylinder)
+        return QString("S=%1   r=%2   L=%3   oś %4")
+            .arg(center).arg(s.r).arg(s.height).arg(QChar("xyz"[s.axis]));
+    return QString("S=%1   %2=%3").arg(center, s.kind == ShapeKind::Ball ? "r" : "a/2").arg(s.r);
 }
 
 QString zoneText(const ZoneDensity& z) {
     switch (z.mode) {
-        case ZoneMode::Constant: return QString("   h=%1").arg(z.hCenter);
-        case ZoneMode::Linear:   return QString("   h: %1→%2").arg(z.hCenter).arg(z.hSurface);
-        case ZoneMode::Formula:  return QString("   h=%1").arg(QString::fromStdString(z.formula));
+        case ZoneMode::Constant: return QString("h=%1").arg(z.hCenter);
+        case ZoneMode::Linear:   return QString("h: %1→%2").arg(z.hCenter).arg(z.hSurface);
+        case ZoneMode::Formula:  return QString("h=%1").arg(QString::fromStdString(z.formula));
         case ZoneMode::None:     break;
     }
-    return {};
+    return "h jak w projekcie";
 }
 
-QString describe(const std::vector<ShapeSpec>& shapes, size_t index) {
-    const ShapeSpec& s = shapes[index];
-    const QString center = QString("(%1, %2, %3)").arg(s.cx).arg(s.cy).arg(s.cz);
-    const QString op = s.subtract ? QString::fromUtf8("−  ") : QString("+  ");
-    if (s.kind == ShapeKind::Mesh)
-        return op + QString("%1   %2   przes.=%3   skala=%4")
-            .arg(shapeName(shapes, index), QFileInfo(QString::fromStdString(s.file)).fileName(),
-                 center)
-            .arg(s.r);
-    if (s.kind == ShapeKind::Cylinder)
-        return op + QString("%1   S=%2   r=%3   L=%4   oś %5")
-            .arg(shapeName(shapes, index), center)
-            .arg(s.r).arg(s.height).arg(QChar("xyz"[s.axis])) + zoneText(s.zone);
-    return op + QString("%1   S=%2   %3=%4")
-        .arg(shapeName(shapes, index), center, s.kind == ShapeKind::Ball ? "r" : "a/2")
-        .arg(s.r) + zoneText(s.zone);
+QString describe(const std::vector<ShapeSpec>& list, size_t i) {
+    const QString op = list[i].subtract ? QString::fromUtf8("−  ") : QString("+  ");
+    return op + shapeName(list, i) + "   " + geometryText(list[i]);
+}
+
+QString describe(const std::vector<ZoneShapeSpec>& list, size_t i) {
+    return "+  " + shapeName(list, i) + "   " + geometryText(list[i]) + "   " +
+           zoneText(list[i].zone);
+}
+
+QString describe(const std::vector<HybridShapeSpec>& list, size_t i) {
+    return shapeName(list, i) + "   " + geometryText(list[i]) +
+           QString("   krok=%1   warstwa=%2").arg(list[i].gridStep).arg(list[i].layer);
 }
 
 // Bryła schowana w całości w innej nic nie zmienia - ostrzegamy o tym.
-bool isInside(const ShapeSpec& in, const ShapeSpec& out) {
+bool isInside(const ShapeGeometry& in, const ShapeGeometry& out) {
     if (in.kind == ShapeKind::Mesh || out.kind == ShapeKind::Mesh) return false;
     if (in.kind == ShapeKind::Cylinder || out.kind == ShapeKind::Cylinder) return false;
     const double eps = 1e-9;
@@ -97,25 +116,114 @@ bool isInside(const ShapeSpec& in, const ShapeSpec& out) {
     return std::sqrt(far2) <= out.r + eps;
 }
 
-QString containmentWarnings(const std::vector<ShapeSpec>& shapes) {
+QString containmentWarnings(const Scene& scene) {
     QStringList lines;
+    const std::vector<ShapeSpec>& shapes = scene.shapes;
 
-    for (size_t i = 0; i < shapes.size() && shapes[i].subtract; ++i)
-        lines << QString("Uwaga: %1 jest wycinana, zanim cokolwiek dodano - "
-                         "przesuń ją niżej na liście.").arg(shapeName(shapes, i));
+    // Bryły z własnym h są dodawane przed zwykłymi, więc wtedy wycięcie na początku ma sens.
+    if (scene.zones.empty())
+        for (size_t i = 0; i < shapes.size() && shapes[i].subtract; ++i)
+            lines << QString("Uwaga: %1 jest wycinana, zanim cokolwiek dodano - "
+                             "przesuń ją niżej na liście.").arg(shapeName(shapes, i));
 
+    // Tylko zwykłe bryły - bryła z własnym h w środku innej to celowe zagęszczenie.
     for (size_t i = 0; i < shapes.size(); ++i)
         for (size_t j = 0; j < shapes.size(); ++j)
             if (i != j && !shapes[i].subtract && !shapes[j].subtract &&
-                shapes[i].zone.mode == ZoneMode::None &&
                 isInside(shapes[i], shapes[j]) &&
                 !(j > i && isInside(shapes[j], shapes[i]))) {   // identyczne bryły: zgłoś raz
                 lines << QString("Uwaga: %1 leży w całości wewnątrz: %2.")
                              .arg(shapeName(shapes, i), shapeName(shapes, j));
                 break;
             }
+
+    if (!scene.hybrids.empty() && shapes.empty() && scene.zones.empty())
+        lines << "Obszary hybrydowe nie tworzą obszaru - dodaj bryłę.";
     return lines.join("\n");
 }
+
+// Odczyt wyniku dialogu do właściwego typu figury.
+void readSpec(const ShapeDialog& dlg, ShapeSpec& s) { s = dlg.shapeSpec(); }
+void readSpec(const ShapeDialog& dlg, ZoneShapeSpec& s) { s = dlg.zoneSpec(); }
+void readSpec(const ShapeDialog& dlg, HybridShapeSpec& s) { s = dlg.hybridSpec(); }
+
+// Okno edycji figury; false = anulowano.
+template <typename T>
+bool runDialog(QWidget* parent, ShapeRole role, T& spec) {
+    ShapeDialog dlg(role, parent);
+    dlg.setSpec(spec);
+    if (dlg.exec() != QDialog::Accepted) return false;
+    readSpec(dlg, spec);
+    return true;
+}
+
+template <typename T>
+void refillList(QListWidget* list, const std::vector<T>& shapes) {
+    const int row = list->currentRow();
+    list->clear();
+    for (size_t i = 0; i < shapes.size(); ++i) list->addItem(describe(shapes, i));
+    list->setCurrentRow(std::min(row, int(shapes.size()) - 1));
+}
+
+// Propozycja położenia nowej figury: obok ostatniej figury tej samej listy (bez siatek,
+// dla nich r to skala), a gdy jej brak - obok ostatniej zwykłej bryły.
+template <typename T>
+bool proposeNear(const std::vector<T>& list, ShapeGeometry& g) {
+    for (auto it = list.rbegin(); it != list.rend(); ++it) {
+        if (it->kind == ShapeKind::Mesh) continue;
+        g.cx = it->cx + it->r;
+        g.cy = it->cy;
+        g.cz = it->cz;
+        g.r = it->r;
+        g.height = it->kind == ShapeKind::Cylinder ? it->height : 2.0 * it->r;
+        g.axis = it->kind == ShapeKind::Cylinder ? it->axis : 2;
+        return true;
+    }
+    return false;
+}
+
+template <typename T>
+bool addTo(QWidget* parent, ShapeRole role, std::vector<T>& list, const ShapeGeometry& g) {
+    T spec;
+    static_cast<ShapeGeometry&>(spec) = g;
+    if (!runDialog(parent, role, spec)) return false;
+    list.push_back(spec);
+    return true;
+}
+
+template <typename T>
+bool editIn(QWidget* parent, ShapeRole role, std::vector<T>& list, int row) {
+    if (row < 0 || row >= int(list.size())) return false;
+    return runDialog(parent, role, list[row]);
+}
+
+template <typename T>
+bool removeFrom(std::vector<T>& list, int row) {
+    if (row < 0 || row >= int(list.size())) return false;
+    list.erase(list.begin() + row);
+    return true;
+}
+
+template <typename T>
+bool moveIn(std::vector<T>& list, int row, int target) {
+    if (row < 0 || target < 0 || target >= int(list.size())) return false;
+    std::swap(list[row], list[target]);
+    return true;
+}
+
+// Wywołuje funkcję, gdy kursor opuści obserwowany widget.
+class LeaveFilter : public QObject {
+public:
+    LeaveFilter(QObject* parent, std::function<void()> onLeave)
+        : QObject(parent), onLeave_(std::move(onLeave)) {}
+protected:
+    bool eventFilter(QObject* obj, QEvent* e) override {
+        if (e->type() == QEvent::Leave) onLeave_();
+        return QObject::eventFilter(obj, e);
+    }
+private:
+    std::function<void()> onLeave_;
+};
 
 }  // namespace
 
@@ -126,35 +234,17 @@ MainWindow::MainWindow() {
     auto* panel = new QWidget;
     auto* layout = new QVBoxLayout(panel);
 
-    layout->addWidget(new QLabel("Bryły"));
-    list_ = new QListWidget;
-    layout->addWidget(list_);
-
-    auto* addBallBtn = new QPushButton("Dodaj kulę...");
-    auto* addBoxBtn = new QPushButton("Dodaj sześcian...");
-    auto* addCylinderBtn = new QPushButton("Dodaj walec...");
-    auto* addRow = new QHBoxLayout;
-    addRow->addWidget(addBallBtn);
-    addRow->addWidget(addBoxBtn);
-    addRow->addWidget(addCylinderBtn);
-    layout->addLayout(addRow);
-    auto* addMeshBtn = new QPushButton("Wczytaj STL...");
-    layout->addWidget(addMeshBtn);
-
-    auto* editBtn = new QPushButton("Edytuj...");
-    auto* removeBtn = new QPushButton("Usuń");
-    auto* editRow = new QHBoxLayout;
-    editRow->addWidget(editBtn);
-    editRow->addWidget(removeBtn);
-    layout->addLayout(editRow);
-
-    // Przy wycinaniu kolejność zmienia wynik.
-    auto* upBtn = new QPushButton("W górę");
-    auto* downBtn = new QPushButton("W dół");
-    auto* orderRow = new QHBoxLayout;
-    orderRow->addWidget(upBtn);
-    orderRow->addWidget(downBtn);
-    layout->addLayout(orderRow);
+    // Trzy osobne listy figur.
+    tabs_ = new QTabWidget;
+    tabs_->addTab(buildShapeTab(ShapeRole::Normal), "Bryły");
+    tabs_->addTab(buildShapeTab(ShapeRole::Zone), "Własne h");
+    tabs_->addTab(buildShapeTab(ShapeRole::Hybrid), "Hybrydowe");
+    tabs_->setTabToolTip(0, "Bryły tworzące obszar (suma / różnica), h z panelu Zagęszczenie.");
+    tabs_->setTabToolTip(1, "Bryły tworzące obszar, wewnątrz których obowiązuje ich własne h\n"
+                            "zamiast h projektu. Dodawane przed zwykłymi bryłami.");
+    tabs_->setTabToolTip(2, "Niewidoczne obszary pomocnicze - nie należą do obszaru.\n"
+                            "Wewnątrz nich regularna siatka (dyskretyzacja hybrydowa).");
+    layout->addWidget(tabs_);
 
     density_ = new DensityPanel;
     layout->addWidget(density_);
@@ -190,7 +280,7 @@ MainWindow::MainWindow() {
         if (i < 0 || i >= lastCloud_.size()) return;
         const PointCloud& pc = lastCloud_;
         QString text = QString("Punkt #%1 (%2)\n(%3, %4, %5)")
-                           .arg(i).arg(pc.type[i] < 0 ? "brzeg" : "wnętrze")
+                           .arg(i).arg(pc.type[i] < 0 ? "brzeg" : pc.type[i] == kGridType ? "siatka" : "wnętrze")
                            .arg(pc.xyz[3*i], 0, 'g', 5).arg(pc.xyz[3*i+1], 0, 'g', 5)
                            .arg(pc.xyz[3*i+2], 0, 'g', 5);
         if (!pc.nnDist.empty()) text += QString("\nd_min = %1").arg(pc.nnDist[i], 0, 'g', 5);
@@ -205,15 +295,6 @@ MainWindow::MainWindow() {
     debounce_.setInterval(200);
     connect(&debounce_, &QTimer::timeout, this, &MainWindow::startJob);
 
-    connect(addBallBtn, &QPushButton::clicked, this, [this] { addShape(ShapeKind::Ball); });
-    connect(addBoxBtn, &QPushButton::clicked, this, [this] { addShape(ShapeKind::Box); });
-    connect(addCylinderBtn, &QPushButton::clicked, this, [this] { addShape(ShapeKind::Cylinder); });
-    connect(addMeshBtn, &QPushButton::clicked, this, [this] { addShape(ShapeKind::Mesh); });
-    connect(editBtn, &QPushButton::clicked, this, &MainWindow::editShape);
-    connect(removeBtn, &QPushButton::clicked, this, &MainWindow::removeShape);
-    connect(upBtn, &QPushButton::clicked, this, [this] { moveShape(-1); });
-    connect(downBtn, &QPushButton::clicked, this, [this] { moveShape(+1); });
-    connect(list_, &QListWidget::itemDoubleClicked, this, &MainWindow::editShape);
     connect(density_, &DensityPanel::changed, this, [this] {
         cloudUpToDate_ = false;
         setModified(true);
@@ -229,81 +310,194 @@ MainWindow::MainWindow() {
     buildMenu();
     resize(1500, 850);
     updateTitle();
-    status_->setText("Brak brył. Dodaj kulę, sześcian, walec albo wczytaj plik STL.");
+    status_->setText(kNoShapes);
 }
 
-void MainWindow::addShape(ShapeKind kind) {
-    // Przesunięcie, żeby nowa bryła nie pokryła się dokładnie z poprzednią.
-    ShapeSpec proposal;
+QWidget* MainWindow::buildShapeTab(ShapeRole role) {
+    auto* tab = new QWidget;
+    auto* layout = new QVBoxLayout(tab);
+    auto* list = new QListWidget;
+    lists_[int(role)] = list;
+    layout->addWidget(list);
+
+    auto* addBallBtn = new QPushButton("Dodaj kulę...");
+    auto* addBoxBtn = new QPushButton("Dodaj sześcian...");
+    auto* addCylinderBtn = new QPushButton("Dodaj walec...");
+    auto* addRow = new QHBoxLayout;
+    addRow->addWidget(addBallBtn);
+    addRow->addWidget(addBoxBtn);
+    addRow->addWidget(addCylinderBtn);
+    layout->addLayout(addRow);
+    connect(addBallBtn, &QPushButton::clicked, this, [this, role] { addShape(role, ShapeKind::Ball); });
+    connect(addBoxBtn, &QPushButton::clicked, this, [this, role] { addShape(role, ShapeKind::Box); });
+    connect(addCylinderBtn, &QPushButton::clicked, this,
+            [this, role] { addShape(role, ShapeKind::Cylinder); });
+    if (role == ShapeRole::Normal) {   // własne h i obszar hybrydowy - bez siatek STL
+        auto* addMeshBtn = new QPushButton("Wczytaj STL...");
+        layout->addWidget(addMeshBtn);
+        connect(addMeshBtn, &QPushButton::clicked, this, [this] { addShape(ShapeRole::Normal, ShapeKind::Mesh); });
+    }
+
+    auto* editBtn = new QPushButton("Edytuj...");
+    auto* removeBtn = new QPushButton("Usuń");
+    auto* editRow = new QHBoxLayout;
+    editRow->addWidget(editBtn);
+    editRow->addWidget(removeBtn);
+    layout->addLayout(editRow);
+
+    // Kolejność: przy wycinaniu zmienia wynik, przy nakładaniu się własnego h / obszarów
+    // hybrydowych wygrywa figura niższa na liście.
+    auto* upBtn = new QPushButton("W górę");
+    auto* downBtn = new QPushButton("W dół");
+    auto* orderRow = new QHBoxLayout;
+    orderRow->addWidget(upBtn);
+    orderRow->addWidget(downBtn);
+    layout->addLayout(orderRow);
+
+    connect(editBtn, &QPushButton::clicked, this, [this, role] { editShape(role); });
+    connect(removeBtn, &QPushButton::clicked, this, [this, role] { removeShape(role); });
+    connect(upBtn, &QPushButton::clicked, this, [this, role] { moveShape(role, -1); });
+    connect(downBtn, &QPushButton::clicked, this, [this, role] { moveShape(role, +1); });
+    connect(list, &QListWidget::itemDoubleClicked, this, [this, role] { editShape(role); });
+
+    // Najechanie na figurę na liście podświetla jej punkty w widoku.
+    list->setMouseTracking(true);
+    connect(list, &QListWidget::itemEntered, this, [this, role, list](QListWidgetItem* item) {
+        setHoveredShape(role, list->row(item));
+    });
+    connect(list, &QListWidget::viewportEntered, this, [this, role] { setHoveredShape(role, -1); });
+    list->viewport()->installEventFilter(
+        new LeaveFilter(list, [this, role] { setHoveredShape(role, -1); }));
+    return tab;
+}
+
+int MainWindow::listSize(ShapeRole role) const {
+    switch (role) {
+    case ShapeRole::Normal: return int(scene_.shapes.size());
+    case ShapeRole::Zone:   return int(scene_.zones.size());
+    case ShapeRole::Hybrid: return int(scene_.hybrids.size());
+    }
+    return 0;
+}
+
+void MainWindow::addShape(ShapeRole role, ShapeKind kind) {
+    // Przesunięcie, żeby nowa figura nie pokryła się dokładnie z poprzednią.
+    ShapeGeometry proposal;
     proposal.kind = kind;
     if (kind == ShapeKind::Mesh) {
         proposal.r = 1.0;
     } else {
-        // Pomijamy siatki - dla nich r to skala, nie rozmiar.
-        for (auto it = shapes_.rbegin(); it != shapes_.rend(); ++it) {
-            if (it->kind == ShapeKind::Mesh) continue;
-            proposal.cx = it->cx + it->r;
-            proposal.cy = it->cy;
-            proposal.cz = it->cz;
-            proposal.r = it->r;
-            proposal.height = it->kind == ShapeKind::Cylinder ? it->height : 2.0 * it->r;
-            proposal.axis = it->kind == ShapeKind::Cylinder ? it->axis : 2;
-            break;
-        }
+        bool found = role == ShapeRole::Zone   ? proposeNear(scene_.zones, proposal)
+                   : role == ShapeRole::Hybrid ? proposeNear(scene_.hybrids, proposal) : false;
+        // Obszar hybrydowy i bryła z własnym h zwykle leżą w istniejącej bryle - bez przesunięcia.
+        if (!found && proposeNear(scene_.shapes, proposal) && role != ShapeRole::Normal)
+            proposal.cx -= proposal.r;
     }
 
-    ShapeDialog dlg(this);
-    dlg.setSpec(proposal);
-    if (dlg.exec() != QDialog::Accepted) return;
-    shapes_.push_back(dlg.spec());
+    bool ok = false;
+    switch (role) {
+    case ShapeRole::Normal: ok = addTo(this, role, scene_.shapes, proposal); break;
+    case ShapeRole::Zone:   ok = addTo(this, role, scene_.zones, proposal); break;
+    case ShapeRole::Hybrid: ok = addTo(this, role, scene_.hybrids, proposal); break;
+    }
+    if (!ok) return;
     shapesChanged();
-    list_->setCurrentRow(int(shapes_.size()) - 1);
+    lists_[int(role)]->setCurrentRow(listSize(role) - 1);
 }
 
-void MainWindow::editShape() {
-    const int row = list_->currentRow();
-    if (row < 0) return;
-    ShapeDialog dlg(this);
-    dlg.setSpec(shapes_[row]);
-    if (dlg.exec() != QDialog::Accepted) return;
-    shapes_[row] = dlg.spec();
+void MainWindow::editShape(ShapeRole role) {
+    const int row = lists_[int(role)]->currentRow();
+    bool ok = false;
+    switch (role) {
+    case ShapeRole::Normal: ok = editIn(this, role, scene_.shapes, row); break;
+    case ShapeRole::Zone:   ok = editIn(this, role, scene_.zones, row); break;
+    case ShapeRole::Hybrid: ok = editIn(this, role, scene_.hybrids, row); break;
+    }
+    if (!ok) return;
     shapesChanged();
-    list_->setCurrentRow(row);
+    lists_[int(role)]->setCurrentRow(row);
 }
 
-void MainWindow::removeShape() {
-    const int row = list_->currentRow();
-    if (row < 0) return;
-    shapes_.erase(shapes_.begin() + row);
+void MainWindow::removeShape(ShapeRole role) {
+    const int row = lists_[int(role)]->currentRow();
+    bool ok = false;
+    switch (role) {
+    case ShapeRole::Normal: ok = removeFrom(scene_.shapes, row); break;
+    case ShapeRole::Zone:   ok = removeFrom(scene_.zones, row); break;
+    case ShapeRole::Hybrid: ok = removeFrom(scene_.hybrids, row); break;
+    }
+    if (!ok) return;
     shapesChanged();
-    list_->setCurrentRow(std::min(row, int(shapes_.size()) - 1));
+    lists_[int(role)]->setCurrentRow(std::min(row, listSize(role) - 1));
 }
 
-void MainWindow::moveShape(int delta) {
-    const int row = list_->currentRow();
+void MainWindow::moveShape(ShapeRole role, int delta) {
+    const int row = lists_[int(role)]->currentRow();
     const int target = row + delta;
-    if (row < 0 || target < 0 || target >= int(shapes_.size())) return;
-    std::swap(shapes_[row], shapes_[target]);
+    bool ok = false;
+    switch (role) {
+    case ShapeRole::Normal: ok = moveIn(scene_.shapes, row, target); break;
+    case ShapeRole::Zone:   ok = moveIn(scene_.zones, row, target); break;
+    case ShapeRole::Hybrid: ok = moveIn(scene_.hybrids, row, target); break;
+    }
+    if (!ok) return;
     shapesChanged();
-    list_->setCurrentRow(target);
+    lists_[int(role)]->setCurrentRow(target);
 }
 
 void MainWindow::shapesChanged() {
     double depth = 0.0;
-    for (const ShapeSpec& s : shapes_) {
-        if (s.subtract) continue;
+    auto extend = [&](const ShapeGeometry& s) {
         const double r = s.kind == ShapeKind::Mesh ? 0.5 * std::cbrt(s.meshVolume) * s.r
                        : s.kind == ShapeKind::Cylinder ? std::min(s.r, 0.5 * s.height) : s.r;
         depth = std::max(depth, r);
-    }
+    };
+    for (const ShapeSpec& s : scene_.shapes) if (!s.subtract) extend(s);
+    for (const ZoneShapeSpec& z : scene_.zones) extend(z);
     density_->setPlotRange(depth);
 
     cloudUpToDate_ = false;
     setModified(true);
-    list_->clear();
-    for (size_t i = 0; i < shapes_.size(); ++i) list_->addItem(describe(shapes_, i));
+    refillList(lists_[int(ShapeRole::Normal)], scene_.shapes);
+    refillList(lists_[int(ShapeRole::Zone)], scene_.zones);
+    refillList(lists_[int(ShapeRole::Hybrid)], scene_.hybrids);
+    tabs_->setTabText(0, QString("Bryły (%1)").arg(scene_.shapes.size()));
+    tabs_->setTabText(1, QString("Własne h (%1)").arg(scene_.zones.size()));
+    tabs_->setTabText(2, QString("Hybrydowe (%1)").arg(scene_.hybrids.size()));
     fitRequested_ = true;
     debounce_.start();
+
+    hoverCache_.clear();      // numery wierszy mogły się zmienić
+    updateShapeHighlight();
+}
+
+void MainWindow::setHoveredShape(ShapeRole role, int row) {
+    if (row < 0 && role != hoverRole_) return;   // opuszczenie innej listy niż wskazana
+    if (role == hoverRole_ && row == hoverRow_) return;
+    hoverRole_ = role;
+    hoverRow_ = row;
+    updateShapeHighlight();
+}
+
+void MainWindow::updateShapeHighlight() {
+    const int row = hoverRow_;
+    const ShapeGeometry* g = nullptr;
+    if (row >= 0 && row < listSize(hoverRole_)) {
+        switch (hoverRole_) {
+        case ShapeRole::Normal: g = &scene_.shapes[row]; break;
+        case ShapeRole::Zone:   g = &scene_.zones[row]; break;
+        case ShapeRole::Hybrid: g = &scene_.hybrids[row]; break;
+        }
+    }
+    if (!g || lastCloud_.size() == 0) {
+        view_->setShapeHighlight({});
+        return;
+    }
+    const std::pair<int, int> key(int(hoverRole_), row);
+    auto it = hoverCache_.find(key);
+    if (it == hoverCache_.end())   // przy siatkach STL liczenie trwa dłużej - wynik zapamiętujemy
+        it = hoverCache_.emplace(key, pointsInShape(*g, lastCloud_)).first;
+    view_->setShapeHighlight(it->second);
 }
 
 void MainWindow::startJob() {
@@ -312,12 +506,15 @@ void MainWindow::startJob() {
         return;
     }
 
-    if (shapes_.empty()) {
+    // Obszary hybrydowe same nie tworzą obszaru.
+    if (scene_.shapes.empty() && scene_.zones.empty()) {
         lastCloud_ = PointCloud{};
+        hoverCache_.clear();
         cloudUpToDate_ = true;
         view_->setPointCloud(PointCloud{}, false);
         metrics_->setCloud(PointCloud{});
-        status_->setText("Brak brył. Dodaj kulę, sześcian, walec albo wczytaj plik STL.");
+        const QString warnings = containmentWarnings(scene_);
+        status_->setText(warnings.isEmpty() ? QString(kNoShapes) : warnings);
         return;
     }
 
@@ -326,7 +523,7 @@ void MainWindow::startJob() {
         status_->setText("Popraw wzór funkcji zagęszczenia.");
         return;
     }
-    const double estimate = estimatePointCount(shapes_, density);
+    const double estimate = estimatePointCount(scene_, density);
     if (estimate > kMaxPoints) {
         status_->setText(QString("Za dużo punktów (ok. %1 mln). Zwiększ h albo zmniejsz bryły.")
                              .arg(estimate / 1e6, 0, 'f', 1));
@@ -337,9 +534,9 @@ void MainWindow::startJob() {
     fitRequested_ = false;
     status_->setText("Generowanie...");
     clock_.start();
-    const std::vector<ShapeSpec> shapes = shapes_;   // kopia dla wątku roboczego
-    watcher_.setFuture(QtConcurrent::run([shapes, density] {
-        return discretize(shapes, density, kMaxPoints);
+    const Scene scene = scene_;   // kopia dla wątku roboczego
+    watcher_.setFuture(QtConcurrent::run([scene, density] {
+        return discretize(scene, density, kMaxPoints);
     }));
 }
 
@@ -372,12 +569,16 @@ void MainWindow::onJobFinished() {
     view_->setPointCloud(pc, jobFit_);
     metrics_->setCloud(pc);
     lastCloud_ = pc;
+    hoverCache_.clear();
+    updateShapeHighlight();   // nowa chmura - podświetlenie wskazanej figury od nowa
     cloudUpToDate_ = !pending_ && !debounce_.isActive();
-    int common = 0;
-    for (int i = 0; i < pc.size(); ++i)
+    int common = 0, grid = 0;
+    for (int i = 0; i < pc.size(); ++i) {
         if (pc.type[i] > 0 && !pc.overlap.empty() && pc.overlap[i] >= 2) ++common;
+        grid += (pc.type[i] == kGridType);
+    }
     int balls = 0, boxes = 0, cylinders = 0, meshes = 0, cuts = 0;
-    for (const ShapeSpec& s : shapes_) {
+    for (const ShapeSpec& s : scene_.shapes) {
         balls += (s.kind == ShapeKind::Ball);
         boxes += (s.kind == ShapeKind::Box);
         cylinders += (s.kind == ShapeKind::Cylinder);
@@ -388,7 +589,12 @@ void MainWindow::onJobFinished() {
                            "Punkty: %6 (w części wspólnej: %7)\nCzas: %8 ms")
                        .arg(balls).arg(boxes).arg(cylinders).arg(meshes).arg(cuts)
                        .arg(pc.size()).arg(common).arg(clock_.elapsed());
-    const QString warnings = containmentWarnings(shapes_);
+    if (!scene_.zones.empty())
+        text += QString("\nBryły z własnym h: %1").arg(scene_.zones.size());
+    if (!scene_.hybrids.empty())
+        text += QString("\nObszary hybrydowe: %1, w siatce: %2 punktów")
+                    .arg(scene_.hybrids.size()).arg(grid);
+    const QString warnings = containmentWarnings(scene_);
     if (!warnings.isEmpty()) text += "\n\n" + warnings;
     status_->setText(text);
     if (pending_) {
@@ -417,7 +623,7 @@ void MainWindow::buildMenu() {
 
 ProjectState MainWindow::currentState() const {
     ProjectState s;
-    s.shapes = shapes_;
+    s.scene = scene_;
     s.density = density_->spec();
     s.pointSize = pointSize_->value();
     return s;
@@ -425,7 +631,7 @@ ProjectState MainWindow::currentState() const {
 
 void MainWindow::applyState(const ProjectState& state) {
     loading_ = true;
-    shapes_ = state.shapes;
+    scene_ = state.scene;
     density_->setSpec(state.density);
     pointSize_->setValue(state.pointSize);
     shapesChanged();

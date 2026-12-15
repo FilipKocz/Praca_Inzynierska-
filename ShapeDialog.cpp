@@ -29,21 +29,25 @@ QDoubleSpinBox* makeSpin(double min, double max, double value) {
 
 }  // namespace
 
-ShapeDialog::ShapeDialog(QWidget* parent) : QDialog(parent) {
-    setWindowTitle("Bryła");
+ShapeDialog::ShapeDialog(ShapeRole role, QWidget* parent) : QDialog(parent), role_(role) {
+    setWindowTitle(role == ShapeRole::Normal ? "Bryła"
+                   : role == ShapeRole::Zone ? "Bryła z własnym h" : "Obszar hybrydowy");
     setMinimumWidth(460);
 
     kind_ = new QComboBox;
     kind_->addItem("Kula", int(ShapeKind::Ball));
     kind_->addItem("Sześcian", int(ShapeKind::Box));
     kind_->addItem("Walec", int(ShapeKind::Cylinder));
-    kind_->addItem("Siatka z pliku (STL)", int(ShapeKind::Mesh));
+    // Własne h i obszar hybrydowy liczą odległość od powierzchni wzorem - bez siatek STL.
+    if (role == ShapeRole::Normal) kind_->addItem("Siatka z pliku (STL)", int(ShapeKind::Mesh));
 
     op_ = new QComboBox;
     op_->addItem("Dodaj do obszaru (suma)", false);
     op_->addItem("Wytnij z obszaru (różnica)", true);
     op_->setToolTip("Operacje wykonywane są w kolejności listy brył,\n"
-                    "np. sześcian, potem wycięta kula, potem dodany mały sześcian.");
+                    "np. sześcian, potem wycięta kula, potem dodany mały sześcian.\n"
+                    "Bryły z własnym h są dodawane przed zwykłymi bryłami.");
+    opLabel_ = new QLabel("Operacja");
 
     file_ = new QLineEdit;
     file_->setReadOnly(true);
@@ -84,11 +88,10 @@ ShapeDialog::ShapeDialog(QWidget* parent) : QDialog(parent) {
     axisLabel_ = new QLabel("Oś walca");
 
     zoneMode_ = new QComboBox;
-    zoneMode_->addItem("jak w całym obszarze", int(ZoneMode::None));
     zoneMode_->addItem("stałe", int(ZoneMode::Constant));
     zoneMode_->addItem("liniowo: środek → powierzchnia", int(ZoneMode::Linear));
     zoneMode_->addItem("własny wzór", int(ZoneMode::Formula));
-    zoneMode_->setToolTip("Własna funkcja zagęszczenia wewnątrz tej bryły.\n"
+    zoneMode_->setToolTip("Własna funkcja zagęszczenia wewnątrz tej bryły - zamiast h projektu.\n"
                           "Poza bryłą obowiązują ustawienia z panelu Zagęszczenie.");
     zoneLabel_ = new QLabel("h w bryle");
     hCenter_ = makeSpin(0.001, 1e6, 0.02);
@@ -104,13 +107,25 @@ ShapeDialog::ShapeDialog(QWidget* parent) : QDialog(parent) {
     formulaInfo_ = new QLabel(kFormulaHelp);
     formulaInfo_->setWordWrap(true);
 
+    gridStep_ = makeSpin(0.001, 1e6, HybridShapeSpec().gridStep);
+    gridStep_->setDecimals(4);
+    gridStep_->setSingleStep(0.005);
+    gridStep_->setToolTip("Odległość między węzłami regularnej siatki sześciennej.");
+    gridStepLabel_ = new QLabel("Krok siatki");
+    layer_ = makeSpin(0.0, 1e6, HybridShapeSpec().layer);
+    layer_->setDecimals(4);
+    layer_->setSingleStep(0.005);
+    layer_->setToolTip("Grubość warstwy punktów nieregularnych przy brzegu obszaru\n"
+                       "(co najmniej krok siatki). Brzeg obszaru hybrydowego nie jest brzegiem.");
+    layerLabel_ = new QLabel("Warstwa przy brzegu");
+
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     connect(buttons, &QDialogButtonBox::accepted, this, &ShapeDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
     auto* form = new QFormLayout(this);
     form->addRow("Typ", kind_);
-    form->addRow("Operacja", op_);
+    form->addRow(opLabel_, op_);
     form->addRow(fileLabel_, fileRow_);
     form->addRow(fileInfo_);
     form->addRow(centerLabel_, center);
@@ -122,6 +137,8 @@ ShapeDialog::ShapeDialog(QWidget* parent) : QDialog(parent) {
     form->addRow(hSurfaceLabel_, hSurface_);
     form->addRow(formulaLabel_, formula_);
     form->addRow(formulaInfo_);
+    form->addRow(gridStepLabel_, gridStep_);
+    form->addRow(layerLabel_, layer_);
     form->addRow(buttons);
 
     connect(kind_, &QComboBox::currentIndexChanged, this, &ShapeDialog::updateForKind);
@@ -145,8 +162,14 @@ void ShapeDialog::updateForKind() {
     axisLabel_->setVisible(cylinder);
     axis_->setVisible(cylinder);
 
-    // Własne h tylko dla brył dodawanych - wycinana bryła nie ma punktów.
-    const bool zoneAllowed = supportsZone(kind) && !op_->currentData().toBool();
+    opLabel_->setVisible(role_ == ShapeRole::Normal);
+    op_->setVisible(role_ == ShapeRole::Normal);
+    gridStepLabel_->setVisible(role_ == ShapeRole::Hybrid);
+    gridStep_->setVisible(role_ == ShapeRole::Hybrid);
+    layerLabel_->setVisible(role_ == ShapeRole::Hybrid);
+    layer_->setVisible(role_ == ShapeRole::Hybrid);
+
+    const bool zoneAllowed = role_ == ShapeRole::Zone;
     const auto zone = static_cast<ZoneMode>(zoneMode_->currentData().toInt());
     zoneLabel_->setVisible(zoneAllowed);
     zoneMode_->setVisible(zoneAllowed);
@@ -222,7 +245,7 @@ void ShapeDialog::accept() {
                                                            fileInfo_->text());
         return;
     }
-    const bool zoneFormula = supportsZone(kind) && !op_->currentData().toBool() &&
+    const bool zoneFormula = role_ == ShapeRole::Zone &&
                              zoneMode_->currentData().toInt() == int(ZoneMode::Formula);
     if (zoneFormula && !checkFormula()) {
         QMessageBox::warning(this, "Wzór h", "Wzór h w bryle jest błędny.\n" + formula_->toolTip());
@@ -231,38 +254,47 @@ void ShapeDialog::accept() {
     QDialog::accept();
 }
 
-void ShapeDialog::setSpec(const ShapeSpec& s) {
-    kind_->setCurrentIndex(kind_->findData(int(s.kind)));
-    op_->setCurrentIndex(s.subtract ? 1 : 0);
+void ShapeDialog::setGeometry(const ShapeGeometry& s) {
+    const int kindIndex = kind_->findData(int(s.kind));
+    kind_->setCurrentIndex(kindIndex >= 0 ? kindIndex : 0);
     cx_->setValue(s.cx);
     cy_->setValue(s.cy);
     cz_->setValue(s.cz);
     r_->setValue(s.r);
     height_->setValue(s.height);
     axis_->setCurrentIndex(axis_->findData(s.axis));
-    zoneMode_->setCurrentIndex(zoneMode_->findData(int(s.zone.mode)));
-    hCenter_->setValue(s.zone.hCenter);
-    hSurface_->setValue(s.zone.hSurface);
-    formula_->setText(QString::fromStdString(s.zone.formula));
     file_->setText(QString::fromStdString(s.file));
     fileOk_ = false;
     if (s.kind == ShapeKind::Mesh && !s.file.empty()) inspectFile(file_->text());
 }
 
-ShapeSpec ShapeDialog::spec() const {
-    ShapeSpec s;
+void ShapeDialog::setSpec(const ShapeSpec& s) {
+    setGeometry(s);
+    op_->setCurrentIndex(s.subtract ? 1 : 0);
+}
+
+void ShapeDialog::setSpec(const ZoneShapeSpec& s) {
+    setGeometry(s);
+    const int modeIndex = zoneMode_->findData(int(s.zone.mode));
+    zoneMode_->setCurrentIndex(modeIndex >= 0 ? modeIndex : 0);
+    hCenter_->setValue(s.zone.hCenter);
+    hSurface_->setValue(s.zone.hSurface);
+    formula_->setText(QString::fromStdString(s.zone.formula));
+}
+
+void ShapeDialog::setSpec(const HybridShapeSpec& s) {
+    setGeometry(s);
+    gridStep_->setValue(s.gridStep);
+    layer_->setValue(s.layer);
+}
+
+ShapeGeometry ShapeDialog::geometry() const {
+    ShapeGeometry s;
     s.kind = static_cast<ShapeKind>(kind_->currentData().toInt());
-    s.subtract = op_->currentData().toBool();
     s.cx = cx_->value();
     s.cy = cy_->value();
     s.cz = cz_->value();
     s.r = r_->value();
-    if (supportsZone(s.kind) && !s.subtract) {
-        s.zone.mode = static_cast<ZoneMode>(zoneMode_->currentData().toInt());
-        s.zone.hCenter = hCenter_->value();
-        s.zone.hSurface = hSurface_->value();
-        s.zone.formula = formula_->text().toStdString();
-    }
     if (s.kind == ShapeKind::Cylinder) {
         s.height = height_->value();
         s.axis = axis_->currentData().toInt();
@@ -271,5 +303,30 @@ ShapeSpec ShapeDialog::spec() const {
         s.file = file_->text().toStdString();
         s.meshVolume = meshVolume_;
     }
+    return s;
+}
+
+ShapeSpec ShapeDialog::shapeSpec() const {
+    ShapeSpec s;
+    static_cast<ShapeGeometry&>(s) = geometry();
+    s.subtract = op_->currentData().toBool();
+    return s;
+}
+
+ZoneShapeSpec ShapeDialog::zoneSpec() const {
+    ZoneShapeSpec s;
+    static_cast<ShapeGeometry&>(s) = geometry();
+    s.zone.mode = static_cast<ZoneMode>(zoneMode_->currentData().toInt());
+    s.zone.hCenter = hCenter_->value();
+    s.zone.hSurface = hSurface_->value();
+    s.zone.formula = formula_->text().toStdString();
+    return s;
+}
+
+HybridShapeSpec ShapeDialog::hybridSpec() const {
+    HybridShapeSpec s;
+    static_cast<ShapeGeometry&>(s) = geometry();
+    s.gridStep = gridStep_->value();
+    s.layer = layer_->value();
     return s;
 }

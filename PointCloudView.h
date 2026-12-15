@@ -23,6 +23,8 @@ public:
     void setPointSize(float px);
     void resetCamera();
     void setNeighborCount(int k);
+    // Punkty figury wskazanej na liście po lewej; pusty wektor = bez podświetlenia.
+    void setShapeHighlight(const std::vector<int>& indices);
 
 signals:
     // index = -1: kursor nie wskazuje żadnego punktu
@@ -74,4 +76,11 @@ private:
     int neighborCount_ = 12;
     QTimer hoverTimer_;              // wskazywanie dopiero, gdy mysz na chwilę się zatrzyma
     QPoint hoverPos_;
+
+    // Podświetlenie figury wskazanej myszą na liście figur
+    QOpenGLBuffer shapeVbo_{QOpenGLBuffer::VertexBuffer};
+    QOpenGLVertexArrayObject shapeVao_;
+    std::vector<float> shapeData_;   // xyz punktów figury
+    bool shapeDirty_ = false;
+    int shapeCount_ = 0;
 };
