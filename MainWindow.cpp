@@ -3,6 +3,8 @@
 #include "ShapeDialog.h"
 #include "DensityPanel.h"
 #include "MetricsPanel.h"
+#include "EditPanel.h"
+#include "LocalQuality.h"
 #include <QListWidget>
 #include <QDoubleSpinBox>
 #include <QSlider>
@@ -23,6 +25,7 @@
 #include <QStatusBar>
 #include <QCloseEvent>
 #include <QDir>
+#include <QApplication>
 #include <QEvent>
 #include <functional>
 #include "PointExport.h"
@@ -244,6 +247,11 @@ MainWindow::MainWindow() {
                             "zamiast h projektu. Dodawane przed zwykłymi bryłami.");
     tabs_->setTabToolTip(2, "Niewidoczne obszary pomocnicze - nie należą do obszaru.\n"
                             "Wewnątrz nich regularna siatka (dyskretyzacja hybrydowa).");
+    // Czwarta zakładka: edycja lokalna gotowej dyskretyzacji.
+    edit_ = new EditPanel;
+    editTab_ = tabs_->addTab(edit_, "Edycja");
+    tabs_->setTabToolTip(editTab_, "Lokalna edycja gotowej dyskretyzacji w wybranej kuli:\n"
+                                   "usunięcie punktów albo ponowne wypełnienie z innym h.");
     layout->addWidget(tabs_);
 
     density_ = new DensityPanel;
@@ -290,6 +298,36 @@ MainWindow::MainWindow() {
                         .arg(dists.front(), 0, 'g', 5).arg(dists.back(), 0, 'g', 5);
         metrics_->setNeighbors(i, dists, text);
     });
+
+    // Edycja lokalna
+    connect(view_, &PointCloudView::pointClicked, this, [this](int i) {
+        if (i < 0 || i >= lastCloud_.size()) return;
+        const PointCloud& pc = lastCloud_;
+        tabs_->setCurrentIndex(editTab_);
+        edit_->setCenter(pc.xyz[3*i], pc.xyz[3*i+1], pc.xyz[3*i+2]);
+        edit_->setInfo(QString("Środek: punkt #%1 (%2).").arg(i)
+                           .arg(pc.type[i] < 0 ? "brzeg" : pc.type[i] == kGridType ? "siatka" : "wnętrze"));
+    });
+    connect(edit_, &EditPanel::selectionChanged, this, [this](double x, double y, double z, double r) {
+        selX_ = x; selY_ = y; selZ_ = z; selR_ = r;
+        updateSelection();
+    });
+    connect(edit_, &EditPanel::applyRequested, this, [this](const EditOp& op) {
+        scene_.edits.push_back(op);
+        editsChanged();
+    });
+    connect(edit_, &EditPanel::removeEditRequested, this, [this](int row) {
+        if (row < 0 || row >= int(scene_.edits.size())) return;
+        scene_.edits.erase(scene_.edits.begin() + row);
+        editsChanged();
+    });
+    connect(edit_, &EditPanel::undoRequested, this, [this] {
+        if (scene_.edits.empty()) return;
+        scene_.edits.pop_back();
+        editsChanged();
+    });
+    connect(edit_, &EditPanel::findWorstRequested, this, &MainWindow::findWorstPoint);
+    connect(tabs_, &QTabWidget::currentChanged, this, [this] { updateSelection(); });
 
     debounce_.setSingleShot(true);
     debounce_.setInterval(200);
@@ -500,6 +538,53 @@ void MainWindow::updateShapeHighlight() {
     view_->setShapeHighlight(it->second);
 }
 
+// Edycja nie zmienia geometrii, więc bez dopasowania kamery.
+void MainWindow::editsChanged() {
+    cloudUpToDate_ = false;
+    setModified(true);
+    edit_->setEdits(scene_.edits);
+    tabs_->setTabText(editTab_, QString("Edycja (%1)").arg(scene_.edits.size()));
+    debounce_.start();
+}
+
+void MainWindow::updateSelection() {
+    const bool visible = tabs_->currentIndex() == editTab_;
+    view_->setSelection(QVector3D(float(selX_), float(selY_), float(selZ_)), float(selR_), visible);
+}
+
+// Półautomatyczna część edycji: program wskazuje punkt wnętrza z najgorszym sąsiedztwem
+// (najmniejsze d_min / d_max dla k sąsiadów, jak w panelu miar) i proponuje kulę edycji.
+void MainWindow::findWorstPoint(bool next) {
+    if (lastCloud_.size() == 0) {
+        edit_->setInfo("Brak punktów.");
+        return;
+    }
+    if (!next) worstFound_.clear();
+    const int k = metrics_->neighborCount();
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    // Pomijamy otoczenie już znalezionych punktów (2 x promień kuli), żeby "Następny"
+    // wskazywał inne miejsce, a nie sąsiada poprzedniego.
+    const WorstPoint w = ::findWorstPoint(lastCloud_, k, worstFound_, 2.0 * edit_->radius());
+    QApplication::restoreOverrideCursor();
+    if (w.index < 0) {
+        edit_->setInfo("Nie znaleziono punktu wnętrza.");
+        return;
+    }
+    worstFound_.push_back(w.index);
+    const PointCloud& pc = lastCloud_;
+    const double r = 2.0 * w.dMax;   // kula obejmuje całe sąsiedztwo punktu z zapasem
+    edit_->setRadius(r);
+    edit_->setH(w.dMean);
+    edit_->setCenter(pc.xyz[3*w.index], pc.xyz[3*w.index+1], pc.xyz[3*w.index+2]);
+    tabs_->setCurrentIndex(editTab_);
+    QString text = QString("Najgorszy punkt #%1: d_min/d_max = %2 (d_min = %3, d_max = %4, k = %5).\n"
+                           "Proponowane: r = 2·d_max = %6, h = średnia odl. do sąsiadów = %7.")
+                       .arg(w.index).arg(w.ratio, 0, 'f', 3).arg(w.dMin, 0, 'g', 4)
+                       .arg(w.dMax, 0, 'g', 4).arg(k).arg(r, 0, 'g', 4).arg(w.dMean, 0, 'g', 4);
+    if (!cloudUpToDate_) text += "\nUwaga: punkty są właśnie przeliczane - wynik może być nieaktualny.";
+    edit_->setInfo(text);
+}
+
 void MainWindow::startJob() {
     if (watcher_.isRunning()) {
         pending_ = true;
@@ -569,6 +654,7 @@ void MainWindow::onJobFinished() {
     view_->setPointCloud(pc, jobFit_);
     metrics_->setCloud(pc);
     lastCloud_ = pc;
+    worstFound_.clear();   // indeksy dotyczyły poprzedniej chmury
     hoverCache_.clear();
     updateShapeHighlight();   // nowa chmura - podświetlenie wskazanej figury od nowa
     cloudUpToDate_ = !pending_ && !debounce_.isActive();
@@ -594,6 +680,8 @@ void MainWindow::onJobFinished() {
     if (!scene_.hybrids.empty())
         text += QString("\nObszary hybrydowe: %1, w siatce: %2 punktów")
                     .arg(scene_.hybrids.size()).arg(grid);
+    if (!scene_.edits.empty())
+        text += QString("\nEdycje lokalne: %1").arg(scene_.edits.size());
     const QString warnings = containmentWarnings(scene_);
     if (!warnings.isEmpty()) text += "\n\n" + warnings;
     status_->setText(text);
@@ -619,6 +707,15 @@ void MainWindow::buildMenu() {
     add("Eksportuj punkty (&VTK)...", QKeySequence(), [this] { exportPoints(true); });
     file->addSeparator();
     add("Za&kończ", QKeySequence::Quit, [this] { close(); });
+
+    QMenu* editMenu = menuBar()->addMenu("&Edycja");
+    QAction* undo = editMenu->addAction("Cofnij ostatnią edycję lokalną");
+    undo->setShortcut(QKeySequence::Undo);
+    connect(undo, &QAction::triggered, this, [this] {
+        if (scene_.edits.empty()) return;
+        scene_.edits.pop_back();
+        editsChanged();
+    });
 }
 
 ProjectState MainWindow::currentState() const {
@@ -635,6 +732,7 @@ void MainWindow::applyState(const ProjectState& state) {
     density_->setSpec(state.density);
     pointSize_->setValue(state.pointSize);
     shapesChanged();
+    editsChanged();
     loading_ = false;
     setModified(false);
 }

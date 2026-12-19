@@ -25,8 +25,12 @@ public:
     void setNeighborCount(int k);
     // Punkty figury wskazanej na liście po lewej; pusty wektor = bez podświetlenia.
     void setShapeHighlight(const std::vector<int>& indices);
+    // Kula edycji: punkty w jej wnętrzu są rysowane jaśniej (podświetlenie).
+    void setSelection(const QVector3D& center, float radius, bool visible);
 
 signals:
+    // Ctrl + klik lewym przyciskiem na punkt (edycja lokalna).
+    void pointClicked(int index);
     // index = -1: kursor nie wskazuje żadnego punktu
     void pointHovered(int index, const QVector<int>& neighbors, const QVector<double>& distances);
 
@@ -45,6 +49,7 @@ private:
     QMatrix4x4 viewMatrix() const;
     QMatrix4x4 projectionMatrix() const;
     void pickAt(const QPoint& pos);
+    int pointAt(const QPoint& pos) const;   // -1: brak punktu pod kursorem
     void setHovered(int index);
 
     QOpenGLShaderProgram program_;
@@ -83,4 +88,9 @@ private:
     std::vector<float> shapeData_;   // xyz punktów figury
     bool shapeDirty_ = false;
     int shapeCount_ = 0;
+
+    // Kula edycji lokalnej
+    QVector3D selCenter_{0, 0, 0};
+    float selRadius_ = 0.0f;
+    bool selVisible_ = false;
 };

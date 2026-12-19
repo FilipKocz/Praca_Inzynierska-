@@ -11,7 +11,8 @@ namespace {
 
 const char* kFormat = "DiscretizationViewer";
 // 2: trzy listy figur (shapes, zoneShapes, hybridShapes) zamiast jednej.
-const int kVersion = 2;
+// 3: lista edycji lokalnych (localEdits).
+const int kVersion = 3;
 
 QString kindName(ShapeKind k) {
     switch (k) {
@@ -208,6 +209,17 @@ bool saveProject(const QString& path, const ProjectState& state, QString& error)
     root["zoneShapes"] = zones;
     root["hybridShapes"] = hybrids;
 
+    QJsonArray edits;
+    for (const EditOp& e : state.scene.edits) {
+        QJsonObject o;
+        o["operation"] = e.kind == EditKind::Remove ? "remove" : "refill";
+        o["center"] = vec3(e.cx, e.cy, e.cz);
+        o["radius"] = e.r;
+        if (e.kind == EditKind::Refill) o["h"] = e.h;
+        edits.append(o);
+    }
+    root["localEdits"] = edits;
+
     QFile f(path);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         error = "Nie można zapisać pliku: " + f.errorString();
@@ -313,6 +325,26 @@ bool loadProject(const QString& path, ProjectState& state, QStringList& warnings
 
     if (version < 2 && density["hybrid"].toBool(false))
         migrateGlobalHybrid(density, loaded, warnings);
+
+    // Edycje lokalne (wersja 3); starsze projekty ich nie mają.
+    const QJsonArray edits = root["localEdits"].toArray();
+    for (int i = 0; i < edits.size(); ++i) {
+        const QJsonObject o = edits[i].toObject();
+        const QString op = o["operation"].toString();
+        const QJsonArray c = o["center"].toArray();
+        if ((op != "remove" && op != "refill") || c.size() != 3) {
+            warnings << QString("Edycja lokalna %1: niepoprawny zapis - pominięto.").arg(i + 1);
+            continue;
+        }
+        EditOp e;
+        e.kind = op == "remove" ? EditKind::Remove : EditKind::Refill;
+        e.cx = c[0].toDouble();
+        e.cy = c[1].toDouble();
+        e.cz = c[2].toDouble();
+        e.r = o["radius"].toDouble(e.r);
+        e.h = o["h"].toDouble(e.h);
+        loaded.scene.edits.push_back(e);
+    }
 
     state = loaded;
     return true;

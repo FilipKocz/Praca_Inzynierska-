@@ -60,11 +60,28 @@ struct HybridShapeSpec : ShapeGeometry {
     double layer = 0.1;
 };
 
-// Cała scena: trzy osobne listy figur.
+
+// Lokalna edycja gotowej dyskretyzacji w kuli (cx, cy, cz, r).
+//   Remove: usuwa punkty wnętrza z kuli (punkty brzegowe zostają),
+//   Refill: usuwa punkty wnętrza z kuli i wypełnia ją ponownie ze stałym odstępem h.
+// Edycje są zapisywane jako lista operacji i wykonywane po kolei po każdym
+// wygenerowaniu punktów, więc przetrwają zmianę parametrów i zapis projektu.
+enum class EditKind { Remove, Refill };
+
+struct EditOp {
+    EditKind kind = EditKind::Refill;
+    double cx = 0.0, cy = 0.0, cz = 0.0;
+    double r = 0.2;
+    double h = 0.02;   // tylko dla Refill
+};
+
+
+// Cała scena: trzy osobne listy figur i lista edycji lokalnych.
 struct Scene {
     std::vector<ShapeSpec> shapes;
     std::vector<ZoneShapeSpec> zones;
     std::vector<HybridShapeSpec> hybrids;
+    std::vector<EditOp> edits;
     bool empty() const { return shapes.empty() && zones.empty() && hybrids.empty(); }
 };
 
@@ -99,6 +116,7 @@ double profileH(const DensitySpec& d, double s);
 // Obszar = suma figur z własnym h, potem zwykłe figury w kolejności listy (`a - b + c`),
 // więc wycięcia z listy zwykłych figur wycinają też figury z własnym h.
 // Obszary hybrydowe nie zmieniają kształtu obszaru, tylko sposób wypełnienia.
+// Na końcu wykonywane są edycje lokalne (scene.edits) w kolejności listy.
 // Rzuca std::runtime_error, gdy wzór jest błędny albo punktów byłoby więcej niż maxPoints.
 PointCloud discretize(const Scene& scene, const DensitySpec& density, double maxPoints);
 
@@ -109,3 +127,7 @@ double estimatePointCount(const Scene& scene, const DensitySpec& density);
 // Indeksy punktów chmury leżących w figurze (wnętrze i powierzchnia) - do podświetlania.
 // Pusty wynik, gdy figury nie da się zbudować (np. brak pliku STL).
 std::vector<int> pointsInShape(const ShapeGeometry& shape, const PointCloud& pc);
+
+
+
+

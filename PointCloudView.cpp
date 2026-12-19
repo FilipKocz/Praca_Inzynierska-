@@ -13,6 +13,9 @@ layout(location = 1) in float aType;
 layout(location = 2) in float aOverlap;
 uniform mat4 uMVP;
 uniform float uPointSize;
+uniform vec3 uSelCenter;    // kula edycji lokalnej
+uniform float uSelRadius;   // <= 0: brak podświetlenia
+uniform int uOnlySel;       // 1: drugie przejście - tylko punkty w kuli, na wierzchu
 out vec3 vColor;
 void main() {
     gl_Position = uMVP * vec4(aPos, 1.0);
@@ -25,6 +28,11 @@ void main() {
         vColor = vec3(0.25, 0.80, 0.35);   // część wspólna
     else
         vColor = vec3(0.20, 0.45, 0.85);   // jedna bryła
+    bool inSel = uSelRadius > 0.0 && distance(aPos, uSelCenter) <= uSelRadius;
+    if (inSel)
+        vColor = mix(vColor, vec3(1.0, 0.92, 0.25), 0.7);   // w kuli edycji
+    if (uOnlySel != 0 && !inSel)
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);              // poza ekranem - pominięty
 }
 )";
 
@@ -224,8 +232,18 @@ void PointCloudView::paintGL() {
     program_.bind();
     program_.setUniformValue("uMVP", mvp);
     program_.setUniformValue("uPointSize", pointSize_ * dpr);
+    program_.setUniformValue("uSelCenter", selCenter_);
+    program_.setUniformValue("uSelRadius", selVisible_ ? selRadius_ : 0.0f);
+    program_.setUniformValue("uOnlySel", GLint(0));
     vao_.bind();
     glDrawArrays(GL_POINTS, 0, count_);
+    if (selVisible_ && selRadius_ > 0.0f) {
+        // Drugie przejście bez testu głębi: punkty w kuli edycji widoczne przez całą chmurę.
+        glDisable(GL_DEPTH_TEST);
+        program_.setUniformValue("uOnlySel", GLint(1));
+        glDrawArrays(GL_POINTS, 0, count_);
+        glEnable(GL_DEPTH_TEST);
+    }
     vao_.release();
     program_.release();
 
@@ -290,8 +308,8 @@ QMatrix4x4 PointCloudView::projectionMatrix() const {
 
 // Rzutuje wszystkie punkty na ekran i wybiera ten pod kursorem; przy kilku
 // - najbliższy kamery (najmniejsza głębokość), bo to on jest widoczny.
-void PointCloudView::pickAt(const QPoint& pos) {
-    if (positions_.empty()) return;
+int PointCloudView::pointAt(const QPoint& pos) const {
+    if (positions_.empty()) return -1;
     const QMatrix4x4 mvp = projectionMatrix() * viewMatrix();
     const float* m = mvp.constData();   // kolumnami
     const float w = float(width()), h = float(height());
@@ -316,7 +334,11 @@ void PointCloudView::pickAt(const QPoint& pos) {
             best = i;
         }
     }
-    setHovered(best);
+    return best;
+}
+
+void PointCloudView::pickAt(const QPoint& pos) {
+    setHovered(pointAt(pos));
 }
 
 void PointCloudView::setHovered(int index) {
@@ -386,6 +408,17 @@ void PointCloudView::leaveEvent(QEvent*) {
 
 void PointCloudView::mousePressEvent(QMouseEvent* e) {
     lastMouse_ = e->position().toPoint();
+    if (e->button() == Qt::LeftButton && (e->modifiers() & Qt::ControlModifier)) {
+        const int i = pointAt(lastMouse_);
+        if (i >= 0) emit pointClicked(i);
+    }
+}
+
+void PointCloudView::setSelection(const QVector3D& center, float radius, bool visible) {
+    selCenter_ = center;
+    selRadius_ = radius;
+    selVisible_ = visible;
+    update();
 }
 
 void PointCloudView::mouseMoveEvent(QMouseEvent* e) {

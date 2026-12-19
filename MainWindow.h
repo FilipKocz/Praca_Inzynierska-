@@ -19,6 +19,7 @@ class QLabel;
 class QCloseEvent;
 class DensityPanel;
 class MetricsPanel;
+class EditPanel;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -50,6 +51,9 @@ private:
     void moveShape(ShapeRole role, int delta);   // -1 w górę, +1 w dół
     int listSize(ShapeRole role) const;
     void shapesChanged();
+    void editsChanged();                 // lista edycji lokalnych się zmieniła
+    void findWorstPoint(bool next);      // półautomatyczny wybór miejsca edycji
+    void updateSelection();              // podświetlenie kuli edycji w widoku
     void startJob();
     void onJobFinished();
     void setHoveredShape(ShapeRole role, int row);   // row = -1: kursor poza figurami
@@ -60,10 +64,14 @@ private:
     QListWidget* lists_[3] = {nullptr, nullptr, nullptr};   // indeks = int(ShapeRole)
     DensityPanel* density_ = nullptr;
     MetricsPanel* metrics_ = nullptr;
+    EditPanel* edit_ = nullptr;
+    int editTab_ = -1;                 // indeks zakładki "Edycja"
+    std::vector<int> worstFound_;      // punkty znalezione przez "Następny" (ostatnia chmura)
+    double selX_ = 0, selY_ = 0, selZ_ = 0, selR_ = 0.2;
     QSlider* pointSize_ = nullptr;
     QLabel* status_ = nullptr;
 
-    Scene scene_;   // trzy osobne listy: zwykłe bryły, bryły z własnym h, obszary hybrydowe
+    Scene scene_;   // trzy listy figur (zwykłe, własne h, hybrydowe) i lista edycji lokalnych
 
     QTimer debounce_;
     QFutureWatcher<PointCloud> watcher_;

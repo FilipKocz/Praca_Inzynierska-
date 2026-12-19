@@ -61,6 +61,8 @@ add_executable(viewer
     Density.h Density.cpp
     DensityPanel.h DensityPanel.cpp
     MetricsPanel.h MetricsPanel.cpp
+    EditPanel.h EditPanel.cpp
+    LocalQuality.h LocalQuality.cpp
     hybrid/HybridFill_fwd.hpp hybrid/HybridFill.hpp
 )
 
@@ -74,3 +76,4 @@ target_link_libraries(viewer PRIVATE
     Qt6::Concurrent
     medusa_nohdf
 )
+

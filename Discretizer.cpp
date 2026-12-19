@@ -10,6 +10,7 @@
 #include <medusa/bits/domains/PolyhedronShape.hpp>
 #include <medusa/bits/domains/GeneralFill.hpp>
 #include <medusa/bits/spatial_search/KDTree.hpp>
+#include <medusa/bits/spatial_search/KDTreeMutable.hpp>
 #include "HybridFill.hpp"   // katalog hybrid/ (CMakeLists.txt), te same pliki co w test_hybrid
 
 #include "CylinderShape.h"
@@ -97,6 +98,84 @@ void removeDegenerateBoundary(DomainDiscretization<Vec3d>& d, const DomainShape<
     if (!toRemove.empty()) d.removeNodes(toRemove);
 }
 
+// Edycje lokalne - wykonywane po wypełnieniu wnętrza, w kolejności listy.
+// Każda edycja najpierw usuwa punkty wnętrza z kuli (brzeg zostaje). Przy Refill kula
+// jest potem wypełniana od nowa algorytmem GeneralFill ze stałym odstępem op.h:
+//  - frontem startowym są istniejące punkty z otoczenia kuli (r + 2h od środka),
+//    więc nowe punkty zachowują odstęp od punktów poza kulą i od brzegu,
+//  - kandydaci są przyjmowani tylko w kuli i w obszarze (własna funkcja contains),
+//  - wypełniana jest osobna, mała struktura `local`, a nie cała dyskretyzacja -
+//    GeneralFill przechodzi po wszystkich punktach struktury, więc czas edycji
+//    zależy od wielkości kuli, a nie od liczby wszystkich punktów.
+void applyEdits(DomainDiscretization<Vec3d>& d, const DomainShape<Vec3d>& shape,
+                const std::vector<EditOp>& edits, double maxPoints) {
+    for (size_t e = 0; e < edits.size(); ++e) {
+        const EditOp& op = edits[e];
+        const std::string name = "Edycja nr " + std::to_string(e + 1) + ": ";
+        if (!(op.r > 0.0)) throw std::runtime_error(name + "promień musi być dodatni.");
+        if (op.kind == EditKind::Refill && !(op.h > 0.0))
+            throw std::runtime_error(name + "h musi być dodatnie.");
+        const Vec3d c(op.cx, op.cy, op.cz);
+
+        // 1. Usunięcie punktów wnętrza z kuli (typ > 0: rozrzucone i siatka).
+        Range<int> inside;
+        for (int i = 0; i < d.size(); ++i)
+            if (d.type(i) > 0 && (d.pos(i) - c).norm() <= op.r) inside.push_back(i);
+        if (!inside.empty()) d.removeNodes(inside);
+        if (op.kind == EditKind::Remove) continue;
+
+        // Kula w obszarze nie może dodać więcej punktów niż jej objętość / h^3.
+        const double added = 4.0 / 3.0 * M_PI * std::pow(op.r / op.h, 3);
+        if (d.size() + added > maxPoints) {
+            std::ostringstream msg;
+            msg << name << "za dużo punktów (ok. " << static_cast<long>(added)
+                << " w kuli). Zwiększ h albo zmniejsz promień.";
+            throw std::runtime_error(msg.str());
+        }
+
+        // 2. Lokalna struktura: punkty z otoczenia kuli jako front startowy.
+        DomainDiscretization<Vec3d> local(shape);
+        const double reach = op.r + 2.0 * op.h;
+        for (int i = 0; i < d.size(); ++i)
+            if ((d.pos(i) - c).norm() <= reach) local.addInternalNode(d.pos(i), 1);
+        const int fixedCount = local.size();
+
+        auto inEdit = [&](const Vec3d& p) {
+            return (p - c).norm() <= op.r && shape.contains(p);
+        };
+        // Zarodek w kuli: bez niego kula większa niż odstęp punktów wokół niej
+        // mogłaby zostać pusta (front z zewnątrz sięga tylko na odległość h).
+        // Najpierw środek, a gdy leży poza obszarem lub za blisko punktu brzegowego
+        // (np. kliknięto punkt brzegowy) - losowy punkt kuli.
+        auto freeSpot = [&](const Vec3d& p) {
+            if (!inEdit(p)) return false;
+            for (int i = 0; i < fixedCount; ++i)
+                if ((local.pos(i) - p).norm() < op.h) return false;
+            return true;
+        };
+        if (freeSpot(c)) {
+            local.addInternalNode(c, 1);
+        } else {
+            std::mt19937 gen(4242 + static_cast<int>(e));
+            std::uniform_real_distribution<double> u(-op.r, op.r);
+            for (int tries = 0; tries < 5000; ++tries) {
+                const Vec3d p = c + Vec3d(u(gen), u(gen), u(gen));
+                if (freeSpot(p)) { local.addInternalNode(p, 1); break; }
+            }
+        }
+
+        KDTreeMutable<Vec3d> tree;
+        GeneralFill<Vec3d> fill;
+        fill.seed(1000 + static_cast<int>(e));
+        fill.maxPoints(static_cast<int>(maxPoints));
+        fill(local, op.h, tree, inEdit, 1);
+
+        // 3. Nowe punkty (za punktami frontu startowego) trafiają do dyskretyzacji.
+        //    Zarodek też jest nowym punktem - leży za fixedCount.
+        for (int i = fixedCount; i < local.size(); ++i) d.addInternalNode(local.pos(i), 1);
+    }
+}
+
 }  // namespace
 
 PointCloud discretize(const Scene& scene, const DensitySpec& density, double maxPoints) {
@@ -141,6 +220,8 @@ PointCloud discretize(const Scene& scene, const DensitySpec& density, double max
         [&](const Vec3d& p) { return h(p[0], p[1], p[2], 0.0); });
     if (d.size() == 0) return {};
 
+
+    //Usuwa punkty na współnych ścianach
     removeDegenerateBoundary(d, *domain);
     if (d.size() == 0) return {};
 
@@ -161,7 +242,6 @@ PointCloud discretize(const Scene& scene, const DensitySpec& density, double max
         fill.seed(42);
         fill(d, hFill, 1);
     } else {
-        // Dyskretyzacja hybrydowa jak w test_hybrid: HybridFill z funkcją isGrid(p).
         // Siatka tylko wewnątrz obszarów hybrydowych i dalej od brzegu obszaru niż ich warstwa;
         // reszta (także warstwa przy brzegu w obszarze hybrydowym) - punkty rozrzucone z h.
         // HybridFill bierze krok siatki z h, więc w siatce podajemy h = krok siatki.
@@ -186,6 +266,8 @@ PointCloud discretize(const Scene& scene, const DensitySpec& density, double max
         fill.maxPoints(static_cast<int>(maxPoints));
         fill(d, hHybrid, isGrid, 1, kGridType);   // 1 = rozrzucone, kGridType = regularne
     }
+
+    applyEdits(d, *domain, scene.edits, maxPoints);
 
     PointCloud pc;
     const int n = d.size();
